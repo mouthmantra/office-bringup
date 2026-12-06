@@ -1,0 +1,22 @@
+# Soda userpatches left out when replaying onto Proton bleeding-edge Wine.
+# One name per line (without .mypatch); the rest of a line is a note.
+
+# ICU built from source inside Wine, which also needs .github/import-msicu.sh.
+# Proton's prebuilt icuuc68/icuin68/icudt68 cover the same need: Wine's icu.dll
+# forwards to them once they are linked into system32/syswow64.
+msicu-cxx-cross-compiler
+msicu-drop-unavailable-headers
+msicu-libunwind-config-order
+msicu-toolchain-compat
+msicu-ucrt-i386-math
+
+# Patch dlls/wineopenxr, which only exists after .github/import-wineopenxr.sh
+# copies it from Proton. VR only; not needed for Office.
+wineopenxr-host-runtime
+zz-wineopenxr-long-types
+
+# Already handled on bleeding-edge: the code these patched is gone.
+# Null check for the Far Cry 4 SteamGameId hack, which Valve reverted
+# (5a12f366641) in favour of "xinput: Only rescan controllers if device could
+# have changed" (575131f385c).
+xinput-guard-missing-steam-game-id
