@@ -1,0 +1,11 @@
+# This folder also holds Wine source and build trees, test prefixes, logs and
+# registry backups (with account data). Publish only what is listed here.
+/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/run-office.sh
+!/docs/
+!/patches/
+!/tools/
+!/wine/

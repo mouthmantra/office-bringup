@@ -1,0 +1,34 @@
+diff --git a/dlls/msxml3/node.c b/dlls/msxml3/node.c
+index 3e389144cd4..550419b6c3e 100644
+--- a/dlls/msxml3/node.c
++++ b/dlls/msxml3/node.c
+@@ -940,7 +940,7 @@ BSTR EnsureCorrectEOL(BSTR sInput)
+ HRESULT node_get_xml(xmlnode *This, BOOL ensure_eol, BSTR *ret)
+ {
+     xmlBufferPtr xml_buf;
+-    xmlNodePtr xmldecl;
++    xmlNodePtr xmldecl, dump_node = This->node, copy = NULL;
+     int size;
+ 
+     if(!ret)
+@@ -954,7 +954,19 @@ HRESULT node_get_xml(xmlnode *This, BOOL ensure_eol, BSTR *ret)
+ 
+     xmldecl = xmldoc_unlink_xmldecl( This->node->doc );
+ 
+-    size = xmlNodeDump(xml_buf, This->node->doc, This->node, 0, 1);
++    /* Native msxml serializes a nested element with the namespace declarations it
++     * inherits from its ancestors, so the result can be loaded on its own.
++     * xmlNodeDump() only writes declarations that live on the subtree itself;
++     * a detached copy gets the inherited ones declared on its root. */
++    if (This->node->type == XML_ELEMENT_NODE && This->node->parent &&
++        This->node->parent->type == XML_ELEMENT_NODE)
++    {
++        copy = xmlDocCopyNode(This->node, This->node->doc, 1);
++        if (copy) dump_node = copy;
++    }
++
++    size = xmlNodeDump(xml_buf, This->node->doc, dump_node, 0, 1);
++    if (copy) xmlFreeNode(copy);
+     if(size > 0) {
+         const xmlChar *buf_content;
+         BSTR content;

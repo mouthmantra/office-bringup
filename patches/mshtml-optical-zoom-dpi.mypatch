@@ -1,0 +1,75 @@
+mshtml: apply host zoom relative to 96 DPI, as Gecko already scales by the DPI.
+
+Office's sign-in dialog (the odc.officeapps.live.com "Sign in" page) showed its page
+about five times too large at 216 DPI. Office is DPI-aware: its WebBrowser host sets
+DOCHOSTUIFLAG_DPI_AWARE and asks for OLECMDID_OPTICAL_ZOOM 225, the display's scale,
+as IE's zoom levels are relative to 96 DPI (IE shows 225% as its default zoom there).
+
+Gecko scales CSS pixels by the display's DPI on its own, so a Gecko full zoom of 2.25
+on top gave 2.25 x 2.25. set_viewer_zoom() now divides IE zoom factors (from
+OLECMDID_OPTICAL_ZOOM and from IE's ZoomFactor setting) by the DPI scale of the
+browser's window, and get_viewer_zoom() multiplies by it, so a host still reads back
+the factor it set; the read-back is rounded rather than truncated. For a DPI-unaware
+process GetDpiForWindow() gives 96, as Gecko's own scale is 1 there: nothing changes.
+
+Checked with Word at 216 DPI: "Setting to 2.250000 (full zoom 1.000000 at DPI scale
+2.250000)", and the page renders at the display's scale.
+
+diff --git a/dlls/mshtml/nsembed.c b/dlls/mshtml/nsembed.c
+index 4aa0926820d..0f98579796e 100644
+--- a/dlls/mshtml/nsembed.c
++++ b/dlls/mshtml/nsembed.c
+@@ -1308,13 +1308,31 @@ BOOL is_gecko_path(const char *path)
+     return ret;
+ }
+ 
++/* Zoom factors from hosts (OLECMDID_OPTICAL_ZOOM) and from IE's ZoomFactor setting are relative
++ * to 96 DPI: a DPI-aware host such as Office asks for 225% at 216 DPI to show a page at the
++ * display's scale. Gecko scales CSS pixels by the DPI on its own, so its full zoom is the
++ * IE zoom divided by that scale; otherwise the page shows at the scale squared. */
++static float get_dpi_scale(GeckoBrowser *browser)
++{
++    UINT dpi = browser->hwnd ? GetDpiForWindow(browser->hwnd) : 0;
++
++    if(!dpi) {
++        HDC hdc = GetDC(NULL);
++        dpi = GetDeviceCaps(hdc, LOGPIXELSY);
++        ReleaseDC(NULL, hdc);
++    }
++    return dpi ? dpi / 96.0f : 1.0f;
++}
++
+ void set_viewer_zoom(GeckoBrowser *browser, float factor)
+ {
+     nsIContentViewer *content_viewer;
+     nsIDocShell *doc_shell;
++    float scale = get_dpi_scale(browser);
+     nsresult nsres;
+ 
+-    TRACE("Setting to %f\n", factor);
++    TRACE("Setting to %f (full zoom %f at DPI scale %f)\n", factor, factor / scale, scale);
++    factor /= scale;
+ 
+     nsres = get_nsinterface((nsISupports*)browser->navigation, &IID_nsIDocShell, (void**)&doc_shell);
+     assert(nsres == NS_OK);
+@@ -1347,6 +1365,7 @@ float get_viewer_zoom(GeckoBrowser *browser)
+     nsres = nsIContentViewer_GetFullZoom(content_viewer, &factor);
+     if(NS_FAILED(nsres))
+         ERR("GetFullZoom failed: %08lx\n", nsres);
++    factor *= get_dpi_scale(browser);
+     TRACE("Got %f\n", factor);
+ 
+     nsIContentViewer_Release(content_viewer);
+diff --git a/dlls/mshtml/olecmd.c b/dlls/mshtml/olecmd.c
+index 8d0eafee812..c1377cdf2df 100644
+--- a/dlls/mshtml/olecmd.c
++++ b/dlls/mshtml/olecmd.c
+@@ -583,7 +583,7 @@ static HRESULT exec_optical_zoom(HTMLDocumentNode *doc, DWORD nCmdexecopt, VARIA
+         set_viewer_zoom(doc->browser, (float)V_I4(pvaIn)/100);
+     if(pvaOut) {
+         V_VT(pvaOut) = VT_I4;
+-        V_I4(pvaOut) = get_viewer_zoom(doc->browser) * 100;
++        V_I4(pvaOut) = get_viewer_zoom(doc->browser) * 100 + 0.5f;
+     }
+     return S_OK;
+ }

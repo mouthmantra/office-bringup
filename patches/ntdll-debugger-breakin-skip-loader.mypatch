@@ -1,0 +1,19 @@
+diff --git a/dlls/ntdll/process.c b/dlls/ntdll/process.c
+index 3747096dd27..40f912e6a09 100644
+--- a/dlls/ntdll/process.c
++++ b/dlls/ntdll/process.c
+@@ -740,9 +740,13 @@ NTSTATUS WINAPI DbgUiIssueRemoteBreakin( HANDLE process )
+     HANDLE handle;
+     NTSTATUS status;
+     OBJECT_ATTRIBUTES attr = { sizeof(attr) };
++    /* The break-in thread only raises a breakpoint. Keep it out of the loader,
++     * as Windows does, so a debugger can attach to a process whose loader lock
++     * is held by a stuck thread. */
++    const ULONG flags = THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH | THREAD_CREATE_FLAGS_SKIP_LOADER_INIT;
+ 
+     status = NtCreateThreadEx( &handle, THREAD_ALL_ACCESS, &attr, process,
+-                               DbgUiRemoteBreakin, NULL, 0, 0, 0, 0, NULL );
++                               DbgUiRemoteBreakin, NULL, flags, 0, 0, 0, NULL );
+ #ifdef _WIN64
+     /* FIXME: hack for debugging 32-bit wow64 process without a 64-bit ntdll */
+     if (status == STATUS_INVALID_PARAMETER)

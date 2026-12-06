@@ -1,0 +1,8 @@
+# Our patches, applied in this order on top of wine/soda-replay.patch (tools/build-wine.sh).
+msxml3-node-xml-inherited-namespaces
+msxml3-xsd-pattern-unicode-escapes
+ntdll-debugger-breakin-skip-loader
+mshtml-optical-zoom-dpi
+onlineid-microsoft-account-device-code
+winex11-office-layered-children
+winex11-wm-class-process-name

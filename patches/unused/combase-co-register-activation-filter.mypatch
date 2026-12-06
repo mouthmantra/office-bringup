@@ -1,0 +1,69 @@
+diff --git a/dlls/combase/combase.c b/dlls/combase/combase.c
+index 34a9a42dc2a..9c402ac30db 100644
+--- a/dlls/combase/combase.c
++++ b/dlls/combase/combase.c
+@@ -2018,6 +2018,26 @@ HRESULT WINAPI CoSwitchCallContext(IUnknown *context, IUnknown **old_context)
+     return S_OK;
+ }
+ 
++/******************************************************************************
++ *          CoRegisterActivationFilter    (combase.@)
++ *
++ * Office registers a process-wide IActivationFilter at startup. Accept it so
++ * the caller carries on; activations are not passed through it yet.
++ */
++HRESULT WINAPI CoRegisterActivationFilter(IUnknown *filter)
++{
++    static int once;
++
++    if (!filter)
++        return E_INVALIDARG;
++
++    if (!once++)
++        FIXME("%p: semi-stub, activation requests are not filtered.\n", filter);
++    else
++        TRACE("%p\n", filter);
++    return S_OK;
++}
++
+ /******************************************************************************
+  *          CoRegisterInitializeSpy    (combase.@)
+  */
+diff --git a/dlls/combase/combase.spec b/dlls/combase/combase.spec
+index 9018b013823..eb91169e31b 100644
+--- a/dlls/combase/combase.spec
++++ b/dlls/combase/combase.spec
+@@ -139,7 +139,7 @@
+ @ stdcall CoQueryClientBlanket(ptr ptr ptr ptr ptr ptr ptr)
+ @ stdcall CoQueryProxyBlanket(ptr ptr ptr ptr ptr ptr ptr ptr)
+ @ stub CoReactivateObject
+-@ stub CoRegisterActivationFilter
++@ stdcall CoRegisterActivationFilter(ptr)
+ @ stdcall CoRegisterChannelHook(ptr ptr)
+ @ stdcall CoRegisterClassObject(ptr ptr long long ptr)
+ @ stdcall CoRegisterInitializeSpy(ptr ptr)
+diff --git a/dlls/ole32/ole32.spec b/dlls/ole32/ole32.spec
+index c600bc3d97d..beca02e07ff 100644
+--- a/dlls/ole32/ole32.spec
++++ b/dlls/ole32/ole32.spec
+@@ -66,6 +66,7 @@
+ @ stdcall CoQueryProxyBlanket(ptr ptr ptr ptr ptr ptr ptr ptr) combase.CoQueryProxyBlanket
+ @ stub CoQueryReleaseObject
+ @ stdcall CoRegisterChannelHook(ptr ptr) combase.CoRegisterChannelHook
++@ stdcall CoRegisterActivationFilter(ptr) combase.CoRegisterActivationFilter
+ @ stdcall CoRegisterClassObject(ptr ptr long long ptr) combase.CoRegisterClassObject
+ @ stdcall CoRegisterInitializeSpy(ptr ptr) combase.CoRegisterInitializeSpy
+ @ stdcall CoRegisterMallocSpy(ptr) combase.CoRegisterMallocSpy
+diff --git a/include/objbase.h b/include/objbase.h
+index 7f7763e8d20..60fec79414b 100644
+--- a/include/objbase.h
++++ b/include/objbase.h
+@@ -396,6 +396,8 @@ WINOLE32API HRESULT WINAPI CoAllowSetForegroundWindow(IUnknown *pUnk, LPVOID lpv
+ WINOLE32API HRESULT WINAPI CoGetObjectContext(REFIID riid, LPVOID *ppv);
+ WINOLE32API HRESULT WINAPI CoRegisterInitializeSpy(IInitializeSpy *spy, ULARGE_INTEGER *cookie);
+ WINOLE32API HRESULT WINAPI CoRevokeInitializeSpy(ULARGE_INTEGER cookie);
++/* The filter is an IActivationFilter, which Wine doesn't declare yet. */
++WINOLE32API HRESULT WINAPI CoRegisterActivationFilter(IUnknown *filter);
+ 
+ WINOLE32API HRESULT WINAPI CoCreateGuid(GUID* pguid);
+ WINOLE32API BOOL WINAPI CoIsOle1Class(REFCLSID rclsid);

@@ -1,0 +1,28 @@
+winex11: outside Steam, name windows after their program again.
+
+Proton's "Fill WM_CLASS based on Steam appid" hack sets WM_CLASS to
+steam_app_<SteamAppId>, and to "steam_proton" for every window when SteamAppId
+is unset. Under Bottles (or plain Wine) SteamAppId is unset, so Word, Excel and
+PowerPoint all share one class: GNOME can't match a window to its launcher
+(Bottles writes StartupWMClass=winword.exe), so Office windows get a generic
+icon and are grouped together in the dock.
+
+Keep steam_app_<id> when SteamAppId is set. Otherwise use the lowercase
+program name, as upstream Wine does (process_name, e.g. "winword.exe"), and
+fall back to steam_proton only when that is unknown.
+
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -1492,6 +1492,11 @@
+             snprintf(proton_app_class, sizeof(proton_app_class), "steam_app_%s", app_id);
+             class_hints->res_name = proton_app_class;
+             class_hints->res_class = proton_app_class;
++        }else if (process_name && *process_name){
++            /* outside Steam, name windows after their program like upstream Wine, so
++             * launchers with StartupWMClass=app.exe (Bottles, winemenubuilder) match */
++            class_hints->res_name = process_name;
++            class_hints->res_class = process_name;
+         }else{
+             class_hints->res_name = steam_proton;
+             class_hints->res_class = steam_proton;

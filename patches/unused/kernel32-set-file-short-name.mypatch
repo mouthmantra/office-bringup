@@ -1,0 +1,126 @@
+diff --git a/dlls/kernel32/file.c b/dlls/kernel32/file.c
+index fab914898ec..2ab6e11e541 100644
+--- a/dlls/kernel32/file.c
++++ b/dlls/kernel32/file.c
+@@ -264,6 +264,59 @@ BOOL WINAPI SetFileCompletionNotificationModes( HANDLE file, UCHAR flags )
+ }
+ 
+ 
++/**************************************************************************
++ *           SetFileShortNameW   (KERNEL32.@)
++ */
++BOOL WINAPI SetFileShortNameW( HANDLE file, LPCWSTR name )
++{
++    FILE_NAME_INFORMATION *info;
++    IO_STATUS_BLOCK io;
++    NTSTATUS status;
++    ULONG len, size;
++
++    TRACE( "%p, %s\n", file, debugstr_w(name) );
++
++    if (!name || !*name)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++
++    len = lstrlenW( name ) * sizeof(WCHAR);
++    size = FIELD_OFFSET( FILE_NAME_INFORMATION, FileName ) + len;
++    if (!(info = HeapAlloc( GetProcessHeap(), 0, size )))
++    {
++        SetLastError( ERROR_NOT_ENOUGH_MEMORY );
++        return FALSE;
++    }
++    info->FileNameLength = len;
++    memcpy( info->FileName, name, len );
++    status = NtSetInformationFile( file, &io, info, size, FileShortNameInformation );
++    HeapFree( GetProcessHeap(), 0, info );
++    return set_ntstatus( status );
++}
++
++
++/**************************************************************************
++ *           SetFileShortNameA   (KERNEL32.@)
++ */
++BOOL WINAPI SetFileShortNameA( HANDLE file, LPCSTR name )
++{
++    WCHAR *nameW;
++    BOOL ret;
++
++    if (!name)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (!(nameW = FILE_name_AtoW( name, TRUE ))) return FALSE;
++    ret = SetFileShortNameW( file, nameW );
++    HeapFree( GetProcessHeap(), 0, nameW );
++    return ret;
++}
++
++
+ /*************************************************************************
+  *           SetHandleCount   (KERNEL32.@)
+  */
+diff --git a/include/winbase.h b/include/winbase.h
+index 3b2287140b1..7c45231ee3e 100644
+--- a/include/winbase.h
++++ b/include/winbase.h
+@@ -2385,6 +2385,9 @@ WINBASEAPI BOOL        WINAPI SetFilePointerEx(HANDLE,LARGE_INTEGER,LARGE_INTEGE
+ WINADVAPI  BOOL        WINAPI SetFileSecurityA(LPCSTR,SECURITY_INFORMATION,PSECURITY_DESCRIPTOR);
+ WINADVAPI  BOOL        WINAPI SetFileSecurityW(LPCWSTR,SECURITY_INFORMATION,PSECURITY_DESCRIPTOR);
+ #define                       SetFileSecurity WINELIB_NAME_AW(SetFileSecurity)
++WINBASEAPI BOOL        WINAPI SetFileShortNameA(HANDLE,LPCSTR);
++WINBASEAPI BOOL        WINAPI SetFileShortNameW(HANDLE,LPCWSTR);
++#define                       SetFileShortName WINELIB_NAME_AW(SetFileShortName)
+ WINBASEAPI BOOL        WINAPI SetFileTime(HANDLE,const FILETIME*,const FILETIME*,const FILETIME*);
+ WINBASEAPI BOOL        WINAPI SetFileValidData(HANDLE,LONGLONG);
+ WINBASEAPI UINT        WINAPI SetHandleCount(UINT);
+diff --git a/dlls/kernel32/kernel32.spec b/dlls/kernel32/kernel32.spec
+index 6343cc4ff29..2706b8b4292 100644
+--- a/dlls/kernel32/kernel32.spec
++++ b/dlls/kernel32/kernel32.spec
+@@ -1445,8 +1446,8 @@
+ # @ stub SetFileIoOverlappedRange
+ @ stdcall -import SetFilePointer(long long ptr long)
+ @ stdcall -import SetFilePointerEx(long int64 ptr long)
+-# @ stub SetFileShortNameA
+-# @ stub SetFileShortNameW
++@ stdcall SetFileShortNameA(long str)
++@ stdcall SetFileShortNameW(long wstr)
+ @ stdcall -import SetFileTime(long ptr ptr ptr)
+ @ stdcall -import SetFileValidData(ptr int64)
+ @ stdcall SetFirmwareEnvironmentVariableA(str str ptr long)
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index 79daea3ac98..7bec6b57bca 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -5599,6 +5599,28 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
+         else status = STATUS_INFO_LENGTH_MISMATCH;
+         break;
+ 
++    case FileShortNameInformation:
++        if (len >= sizeof(FILE_NAME_INFORMATION))
++        {
++            const FILE_NAME_INFORMATION *info = ptr;
++
++            if (!info->FileNameLength || info->FileNameLength % sizeof(WCHAR) ||
++                info->FileNameLength > len - offsetof( FILE_NAME_INFORMATION, FileName ))
++                return io->Status = STATUS_INVALID_PARAMETER;
++
++            if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )))
++                return io->Status = status;
++            if (needs_close) close( fd );
++
++            /* 8.3 names are derived from the long name and can't be stored,
++             * which is what a volume with short names disabled reports. */
++            WARN( "%p: can't set short name %s\n", handle,
++                  debugstr_wn( info->FileName, info->FileNameLength / sizeof(WCHAR) ));
++            status = STATUS_SHORT_NAMES_NOT_ENABLED_ON_VOLUME;
++        }
++        else status = STATUS_INVALID_PARAMETER_3;
++        break;
++
+     case FileAllInformation:
+         status = STATUS_INVALID_INFO_CLASS;
+         break;

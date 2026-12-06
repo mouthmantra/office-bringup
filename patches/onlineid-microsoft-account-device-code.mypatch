@@ -1,0 +1,1817 @@
+windows.security.authentication.onlineid: sign Microsoft accounts in without the host bridge.
+
+Without SODA_IDENTITY_BRIDGE_SOCKET (Soda's macOS host app), Soda's WAM falls back to
+the OAuth device code flow on login.microsoftonline.com. It only accepted GUID client
+ids, but Office signs Microsoft (consumer) accounts in with its 16 hex digit Live
+client id, 00000000480728C5: every account list and token request failed with
+E_INVALIDARG, and interactive sign-in showed OneAuth's "An unexpected error",
+Tag 7q6ca, code 2147500037.
+
+The identity platform knows such ids as zero-extended GUIDs and only accepts that
+form: 00000000-0000-0000-0000-0000480728c5 gets a device code for Office's
+service::...::MBI_SSL scopes from /consumers/oauth2/v2.0/devicecode, while
+00000000480728C5 gets AADSTS700016. identity_client_guid() maps both forms for the
+device code, token and account list paths, and the id token audience check accepts
+either form, case-insensitively.
+
+The prompt now shows the verification address as well as the code, and if no
+browser opens, shows them again instead of failing: the sign-in works from any
+browser. Token requests and account lists also trace their provider, authority,
+client id and scopes (never the login hint) on the onlineid channel.
+
+Microsoft's error replies are logged as ERRs, with the HTTP status, the OAuth error and
+the first line of its description (the AADSTS number and message): the device code
+request, the device code token poll and token refresh all turned any of them into a
+bare E_ACCESSDENIED, which OneAuth shows as code 2147942405.
+
+Signing in still failed after the user approved the code in the browser: redeeming
+the device code for Office's scopes got HTTP 400 invalid_grant, "AADSTS70000: The
+request was denied because one or more scopes requested are unauthorized or expired",
+for openid profile email offline_access service::ssl.live.com::MBI_SSL_SHORT. The
+Office client is pre-authorized for those scopes (a device code request for them
+succeeds, while another Microsoft account client gets "not been pre-authorized"); it
+is the device code grant that does not hand out the legacy service ticket.
+
+So the v2 device code now only signs in, for openid profile email offline_access: the
+id token gives the account and the refresh token goes to the keyring. The requested
+token then comes from that refresh token, the same way as for a silent request. When
+the identity platform refuses a refresh for Microsoft account service ticket scopes
+(service::<site>::<policy>, consumers authority, a 00000000-0000-0000-XXXX-... client),
+the refresh is retried at login.live.com/oauth20_token.srf with the client's 16 hex
+digit id and only those scopes; login.live.com is the Microsoft account service
+itself, and its reply carries no id token, so the stored one keeps naming the account.
+
+v2 then refused that sign-in-only redemption as well, with the same AADSTS70000, and
+login.live.com's own device code flow (oauth20_connect.srf, microsoft.com/link) fails the
+same way once the user has approved the code: invalid_grant, "one or more scopes
+requested are unauthorized or expired". Device codes are a dead end for Office's client.
+
+What login.live.com does have registered for it is the desktop redirect,
+https://login.live.com/oauth20_desktop.srf: the authorization code flow that Windows
+runs in its own browser window. Microsoft accounts on a Microsoft account client
+(consumers authority, 00000000-0000-0000-XXXX-... client id) now sign in that way, with
+PKCE (S256) and a state value, for the service ticket Office asked for plus openid
+profile email offline_access at once, as Windows does. The code is redeemed at
+oauth20_token.srf and that reply's tokens are kept like any other; if it has no id token
+naming the account for this client, the account is described by an unsigned one made
+from its user id (and the login hint, if Office gave one). The v2 device code path
+remains for every other client.
+
+Requests for tickets that are never handed out (OneCollector telemetry, which Office
+asks for through OnlineIdSystemAuthenticator) are refused before any prompt, so they
+cannot put a sign-in prompt on screen.
+
+The redirect page removes the code from its address as soon as it runs, and Microsoft's
+other accepted redirect, login.microsoftonline.com/common/oauth2/nativeclient, now shows
+a phishing warning instead, so the code cannot be taken from the user's own browser.
+sign_in_window.c and sign_in_unix.c add a sign-in window that takes it the way Windows'
+web authentication broker does: a WebKitGTK window, run by the Unix side as a small
+python3 program (WebKit2 4.1 GObject bindings, Debian gir1.2-webkit2-4.1), that shows
+the sign-in pages and hands back the first navigation to oauth20_desktop.srf before it
+loads. It keeps no cookies, refuses pop-ups and links to other applications, returns the
+address over a pipe (never on a command line or in a file), quits when Office cancels or
+goes away, and closing it, or the page's own close button, is a user cancel. Wine's
+mshtml cannot run Microsoft's current sign-in pages (they need Event to be a constructor,
+and ErrorEvent), which is why the window is not an embedded WebBrowser control. Without
+python3 or the bindings, sign-in fails with ERROR_NOT_SUPPORTED and a message naming
+the package.
+
+Interactive requests pass Office's LoginHint request property, if any, as the login hint.
+
+login.live.com's token replies have no client_info, the identity platform's
+{"uid":<object id>,"utid":<tenant id>} in base64url, which only the v2 endpoint sends.
+Office (OneAuth) keys its accounts by "<uid>.<utid>", and with an empty client_info in
+the oauth2_batch token and no wamcompat_client_info it failed the sign-in reply with
+"Something went wrong", Tag 649k9, code 0, although the sign-in had succeeded. Token
+replies without one now get one made from the account's object id and tenant id (both
+GUIDs, else none is made), so the account key is the same as with a v2 reply.
+
+diff --git a/dlls/windows.security.authentication.onlineid/Makefile.in b/dlls/windows.security.authentication.onlineid/Makefile.in
+index 6ca2a5f725d..e1477cd61a8 100644
+--- a/dlls/windows.security.authentication.onlineid/Makefile.in
++++ b/dlls/windows.security.authentication.onlineid/Makefile.in
+@@ -2,7 +2,7 @@ MODULE  = windows.security.authentication.onlineid.dll
+ UNIXLIB = windows.security.authentication.onlineid.so
+ UNIX_CFLAGS = $(SECRET_CFLAGS)
+ UNIX_LIBS = $(PTHREAD_LIBS)
+-IMPORTS = combase crypt32 ole32 shell32 user32 winhttp
++IMPORTS = bcrypt combase crypt32 ole32 shell32 user32 winhttp
+ 
+ SOURCES = \
+ 	async.c \
+@@ -13,6 +13,8 @@ SOURCES = \
+ 	main.c \
+ 	native_store.c \
+ 	result.c \
++	sign_in_unix.c \
++	sign_in_window.c \
+ 	string_map.c \
+ 	ticket.c \
+ 	web_account.c \
+diff --git a/dlls/windows.security.authentication.onlineid/device_code.c b/dlls/windows.security.authentication.onlineid/device_code.c
+index 298da3df6d9..db724da8cc3 100644
+--- a/dlls/windows.security.authentication.onlineid/device_code.c
++++ b/dlls/windows.security.authentication.onlineid/device_code.c
+@@ -13,11 +13,18 @@
+ #include <stdio.h>
+ 
+ #include "shellapi.h"
++#include "bcrypt.h"
+ #include "wincrypt.h"
+ #include "winhttp.h"
+ #include "unixlib.h"
+ #include "eagle_identity_trace.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(onlineid);
++
+ #define IDENTITY_HOST L"login.microsoftonline.com"
++#define LIVE_HOST L"login.live.com"
++#define LIVE_REDIRECT "https://login.live.com/oauth20_desktop.srf"
+ #define MAX_HTTP_RESPONSE (4 * 1024 * 1024)
+ 
+ static LONG trace_counter;
+@@ -72,6 +79,40 @@ static HRESULT guid_to_utf8( const GUID *guid, char value[37] )
+     return S_OK;
+ }
+ 
++static BOOL is_hex_digit( WCHAR ch )
++{
++    return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
++}
++
++/* Microsoft account applications have 16 hex digit ids, such as Office's 00000000480728C5. The
++ * identity platform knows them as GUIDs too, zero-extended: 00000000-0000-0000-0000-0000480728c5,
++ * and only accepts that form. */
++HRESULT identity_client_guid( HSTRING client_id, GUID *guid )
++{
++    WCHAR guid_string[39];
++    const WCHAR *value;
++    UINT32 length, i;
++
++    value = WindowsGetStringRawBuffer( client_id, &length );
++    if (wcslen( value ) != length) return E_INVALIDARG;
++    if (length == 16)
++    {
++        for (i = 0; i < length; ++i) if (!is_hex_digit( value[i] )) return E_INVALIDARG;
++        swprintf( guid_string, ARRAY_SIZE(guid_string), L"{00000000-0000-0000-%.4s-%.12s}", value, value + 4 );
++    }
++    else if (length == 36) swprintf( guid_string, ARRAY_SIZE(guid_string), L"{%s}", value );
++    else return E_INVALIDARG;
++    return FAILED(CLSIDFromString( guid_string, guid )) ? E_INVALIDARG : S_OK;
++}
++
++/* an id token's audience is the client id, in either form for Microsoft account applications */
++static BOOL is_client_audience( const char *audience, const char *client_id )
++{
++    if (!_stricmp( audience, client_id )) return TRUE;
++    return strlen( audience ) == 16 && !strncmp( client_id, "00000000-0000-0000-", 19 ) &&
++           !_strnicmp( client_id + 19, audience, 4 ) && client_id[23] == '-' && !_stricmp( client_id + 24, audience + 4 );
++}
++
+ HRESULT identity_authority_tenant( HSTRING authority, WCHAR tenant[37] )
+ {
+     static const WCHAR * const issuers[] = {L"https://login.microsoftonline.com/",
+@@ -157,7 +198,8 @@ static void CALLBACK cancel_request( TP_CALLBACK_INSTANCE *instance, void *conte
+     if (request) WinHttpCloseHandle( request );
+ }
+ 
+-static HRESULT http_post( const WCHAR *path, const char *body, HANDLE cancel, char **response, DWORD *status )
++static HRESULT http_post_to( const WCHAR *host, const WCHAR *path, const char *body, HANDLE cancel,
++                             char **response, DWORD *status )
+ {
+     static const WCHAR headers[] = L"Content-Type: application/x-www-form-urlencoded\r\n";
+     HINTERNET session = NULL, connection = NULL, request = NULL;
+@@ -173,7 +215,7 @@ static HRESULT http_post( const WCHAR *path, const char *body, HANDLE cancel, ch
+     if (cancelled( cancel )) return HRESULT_FROM_WIN32( ERROR_CANCELLED );
+     if (!(session = WinHttpOpen( L"Soda Identity/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0 )) ||
+-        !(connection = WinHttpConnect( session, IDENTITY_HOST, INTERNET_DEFAULT_HTTPS_PORT, 0 )) ||
++        !(connection = WinHttpConnect( session, host, INTERNET_DEFAULT_HTTPS_PORT, 0 )) ||
+         !(request = WinHttpOpenRequest( connection, L"POST", path, NULL, WINHTTP_NO_REFERER,
+                                         WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE )))
+     {
+@@ -265,6 +307,11 @@ done:
+     return hr;
+ }
+ 
++static HRESULT http_post( const WCHAR *path, const char *body, HANDLE cancel, char **response, DWORD *status )
++{
++    return http_post_to( IDENTITY_HOST, path, body, cancel, response, status );
++}
++
+ static const char *skip_json_space( const char *cursor )
+ {
+     while (*cursor == ' ' || *cursor == '\t' || *cursor == '\r' || *cursor == '\n') ++cursor;
+@@ -411,6 +458,30 @@ static HRESULT json_uint( const char *json, const char *name, UINT32 *out )
+     return HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
+ }
+ 
++/* Microsoft's error replies carry an "error" code and an "error_description" that starts with
++ * the AADSTS number; log them, as the caller only gets a generic HRESULT. They hold no tokens. */
++static void log_identity_reply( BOOL fallback, const char *what, DWORD status, const char *response )
++{
++    char *error = NULL, *description = NULL;
++    const char *text;
++
++    if (response)
++    {
++        json_string( response, "error", &error );
++        json_string( response, "error_description", &description );
++    }
++    text = description ? debugstr_an( description, strcspn( description, "\r\n" ) ) : "(no description)";
++    if (fallback) WARN( "%s: HTTP %lu, error %s: %s; trying login.live.com\n", what, status, debugstr_a(error), text );
++    else ERR( "%s: HTTP %lu, error %s: %s\n", what, status, debugstr_a(error), text );
++    free( error );
++    free( description );
++}
++
++static void log_identity_error( const char *what, DWORD status, const char *response )
++{
++    log_identity_reply( FALSE, what, status, response );
++}
++
+ static HRESULT utf8_to_hstring( const char *value, HSTRING *out )
+ {
+     WCHAR *wide;
+@@ -451,35 +522,51 @@ static LRESULT CALLBACK prompt_hook( int code, WPARAM wparam, LPARAM lparam )
+     return CallNextHookEx( NULL, code, wparam, lparam );
+ }
+ 
+-static HRESULT show_device_prompt( const char *verification_uri, const char *user_code, HANDLE cancel )
++/* MessageBoxW that closes itself when the request is cancelled; 0 on failure */
++static int prompt_box( const WCHAR *message, UINT type, HANDLE cancel )
+ {
+-    WCHAR uri[1024], code[128], message[1400];
+     HHOOK hook = NULL;
+     int result;
+ 
+-    if (!MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS, verification_uri, -1, uri, ARRAY_SIZE(uri) ) ||
+-        !MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS, user_code, -1, code, ARRAY_SIZE(code) ))
+-        return HRESULT_FROM_WIN32( GetLastError() );
+-    swprintf( message, ARRAY_SIZE(message),
+-              L"Sign in to Microsoft 365 in your browser.\n\nCode: %s\n\nThe browser will open after you continue.", code );
+-    if (cancelled( cancel )) return HRESULT_FROM_WIN32( ERROR_CANCELLED );
++    if (cancelled( cancel )) return IDCANCEL;
+     if (cancel)
+     {
+         if (!InitOnceExecuteOnce( &prompt_once, prompt_initialize, NULL, NULL ) || !TlsSetValue( prompt_tls, cancel ))
+-            return HRESULT_FROM_WIN32( GetLastError() );
++            return 0;
+         if (!(hook = SetWindowsHookExW( WH_CBT, prompt_hook, NULL, GetCurrentThreadId() )))
+         {
+             TlsSetValue( prompt_tls, NULL );
+-            return HRESULT_FROM_WIN32( GetLastError() );
++            return 0;
+         }
+     }
+-    result = MessageBoxW( NULL, message, L"Microsoft 365 sign-in", MB_OKCANCEL | MB_ICONINFORMATION );
++    result = MessageBoxW( NULL, message, L"Microsoft 365 sign-in", type );
+     if (hook) UnhookWindowsHookEx( hook );
+     if (cancel) TlsSetValue( prompt_tls, NULL );
+-    if (result != IDOK || cancelled( cancel ))
+-        return HRESULT_FROM_WIN32( ERROR_CANCELLED );
++    return cancelled( cancel ) ? IDCANCEL : result;
++}
++
++static HRESULT show_device_prompt( const char *verification_uri, const char *user_code, HANDLE cancel )
++{
++    WCHAR uri[1024], code[128], message[1400];
++    int result;
++
++    if (!MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS, verification_uri, -1, uri, ARRAY_SIZE(uri) ) ||
++        !MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS, user_code, -1, code, ARRAY_SIZE(code) ))
++        return HRESULT_FROM_WIN32( GetLastError() );
++    swprintf( message, ARRAY_SIZE(message),
++              L"Sign in to Microsoft 365 in your browser.\n\nGo to %s and enter this code:\n\n%s\n\n"
++              L"The browser will open after you continue.", uri, code );
++    if (!(result = prompt_box( message, MB_OKCANCEL | MB_ICONINFORMATION, cancel )))
++        return HRESULT_FROM_WIN32( GetLastError() );
++    if (result != IDOK) return HRESULT_FROM_WIN32( ERROR_CANCELLED );
+     if ((INT_PTR)ShellExecuteW( NULL, L"open", uri, NULL, NULL, SW_SHOWNORMAL ) <= 32)
+-        return HRESULT_FROM_WIN32( ERROR_OPEN_FAILED );
++    {
++        /* the sign-in still works from any browser, so keep the code on screen instead of failing */
++        swprintf( message, ARRAY_SIZE(message),
++                  L"The browser could not be opened.\n\nGo to %s in any browser and enter this code:\n\n%s", uri, code );
++        MessageBoxW( NULL, message, L"Microsoft 365 sign-in", MB_OK | MB_ICONINFORMATION );
++        if (cancelled( cancel )) return HRESULT_FROM_WIN32( ERROR_CANCELLED );
++    }
+     return S_OK;
+ }
+ 
+@@ -517,7 +604,7 @@ static HRESULT read_account( const char *id_token, const char *client_id, struct
+         memchr( claims, 0, decoded_size )) goto done;
+     claims[decoded_size] = 0;
+     if (FAILED(hr = json_string( claims, "aud", &audience ))) goto done;
+-    if (strcmp( audience, client_id ))
++    if (!is_client_audience( audience, client_id ))
+     {
+         hr = E_ACCESSDENIED;
+         goto done;
+@@ -563,7 +650,7 @@ HRESULT identity_device_list_accounts( HSTRING client_id, HSTRING authority, HAN
+     char client[37] = "", *records = NULL, *cursor, *id, *username = NULL, *account_id = NULL;
+     BYTE *data;
+     DWORD size = 0, remaining, record_size, count, i, j, id_size, username_size, output_size = sizeof(count);
+-    UINT32 length, returned = 0;
++    UINT32 returned = 0;
+     INT32 comparison;
+     HRESULT hr;
+     ULONG trace_id = InterlockedIncrement( &trace_counter );
+@@ -582,18 +669,9 @@ HRESULT identity_device_list_accounts( HSTRING client_id, HSTRING authority, HAN
+         return hr;
+     }
+     if (FAILED(hr = build_endpoint( authority, L"token", path ))) goto done;
+-    if (WindowsGetStringLen( client_id ))
+-    {
+-        const WCHAR *value = WindowsGetStringRawBuffer( client_id, &length );
+-        if (length != 36 || wcslen(value) != length)
+-        {
+-            hr = E_INVALIDARG;
+-            goto done;
+-        }
+-        swprintf( guid_string, ARRAY_SIZE(guid_string), L"{%s}", value );
+-        if (FAILED(hr = CLSIDFromString( guid_string, &application_id )) ||
+-            FAILED(hr = guid_to_utf8( &application_id, client ))) goto done;
+-    }
++    if (WindowsGetStringLen( client_id ) &&
++        (FAILED(hr = identity_client_guid( client_id, &application_id )) ||
++         FAILED(hr = guid_to_utf8( &application_id, client )))) goto done;
+     if (!(records = calloc( 1, MAX_HTTP_RESPONSE )))
+     {
+         hr = E_OUTOFMEMORY;
+@@ -717,9 +795,11 @@ done:
+     return hr;
+ }
+ 
++static const char sign_in_scopes[] = "openid profile email offline_access";
++
+ static HRESULT build_scopes( HSTRING service, char **out )
+ {
+-    static const char defaults[] = "openid profile email offline_access";
++    static const char *defaults = sign_in_scopes;
+     static const char licensing_ticket[] = "service::https://licensing.m365.svc.cloud.microsoft/::MBI_SSL_SHORT";
+     static const char licensing_scope[] = "https://licensing.m365.svc.cloud.microsoft/.default";
+     char *requested = NULL;
+@@ -734,7 +814,7 @@ static HRESULT build_scopes( HSTRING service, char **out )
+         return E_INVALIDARG;
+     }
+     scope = !strcmp( requested, licensing_ticket ) ? licensing_scope : requested;
+-    size = sizeof(defaults) + strlen( scope ) + 1;
++    size = strlen( defaults ) + strlen( scope ) + 2;
+     if (!(*out = malloc( size )))
+     {
+         free( requested );
+@@ -750,7 +830,8 @@ static HRESULT build_scopes( HSTRING service, char **out )
+     return S_OK;
+ }
+ 
+-static HRESULT save_native_tokens( const char *response, const char *old_refresh, const char *old_id,
++/* old_id is the id token to keep when the response has none, or always with keep_id */
++static HRESULT save_native_tokens( const char *response, const char *old_refresh, const char *old_id, BOOL keep_id,
+                                    const char *client_id, HSTRING authority )
+ {
+     char *refresh = NULL, *id = NULL, *record = NULL;
+@@ -761,7 +842,7 @@ static HRESULT save_native_tokens( const char *response, const char *old_refresh
+     if (hr == HRESULT_FROM_WIN32( ERROR_NOT_FOUND ) && old_refresh)
+         hr = (refresh = strdup(old_refresh)) ? S_OK : E_OUTOFMEMORY;
+     if (FAILED(hr)) goto done;
+-    hr = json_string( response, "id_token", &id );
++    hr = keep_id ? HRESULT_FROM_WIN32( ERROR_NOT_FOUND ) : json_string( response, "id_token", &id );
+     if (hr == HRESULT_FROM_WIN32( ERROR_NOT_FOUND ) && old_id)
+         hr = (id = strdup(old_id)) ? S_OK : E_OUTOFMEMORY;
+     if (FAILED(hr)) goto done;
+@@ -793,7 +874,70 @@ done:
+     return hr;
+ }
+ 
+-static HRESULT token_reply( const char *response, const char *old_id, const char *client_id,
++static void base64url( const BYTE *data, SIZE_T size, char *out )
++{
++    static const char table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
++    UINT32 bits = 0;
++    int count = 0;
++    SIZE_T i;
++
++    for (i = 0; i < size; ++i)
++    {
++        bits = (bits << 8) | data[i];
++        count += 8;
++        while (count >= 6)
++        {
++            count -= 6;
++            *out++ = table[(bits >> count) & 63];
++        }
++    }
++    if (count) *out++ = table[(bits << (6 - count)) & 63];
++    *out = 0;
++}
++
++static BOOL is_guid_text( const char *text )
++{
++    int i;
++
++    for (i = 0; i < 36; ++i)
++    {
++        if (i == 8 || i == 13 || i == 18 || i == 23)
++        {
++            if (text[i] != '-') return FALSE;
++        }
++        else if (!text[i] || !strchr( "0123456789abcdefABCDEF", text[i] )) return FALSE;
++    }
++    return !text[i];
++}
++
++/* The identity platform's client_info, {"uid":<object id>,"utid":<tenant id>} in base64url,
++ * for a reply that has none: login.live.com never sends one. Office (OneAuth) keys its
++ * accounts by "<uid>.<utid>" and fails a sign-in whose reply has no client_info. */
++static HRESULT make_client_info( const struct identity_reply *reply, HSTRING *out )
++{
++    char *account = NULL, *tenant = NULL, json[128], encoded[(sizeof(json) * 4 + 2) / 3 + 1];
++    HRESULT hr;
++
++    *out = NULL;
++    if (!WindowsGetStringLen( reply->account_id ) || !WindowsGetStringLen( reply->tenant_id )) return S_FALSE;
++    if (FAILED(hr = hstring_to_utf8( reply->account_id, &account )) ||
++        FAILED(hr = hstring_to_utf8( reply->tenant_id, &tenant ))) goto done;
++    if (!is_guid_text( account ) || !is_guid_text( tenant ))
++    {
++        hr = S_FALSE;
++        goto done;
++    }
++    snprintf( json, sizeof(json), "{\"ver\":\"1.0\",\"uid\":\"%s\",\"utid\":\"%s\"}", account, tenant );
++    base64url( (const BYTE *)json, strlen( json ), encoded );
++    hr = utf8_to_hstring( encoded, out );
++
++done:
++    free( account );
++    free( tenant );
++    return hr;
++}
++
++static HRESULT token_reply( const char *response, const char *old_id, BOOL keep_id, const char *client_id,
+                             struct identity_reply *reply )
+ {
+     char *access = NULL, *id = NULL, *scopes = NULL, *client_info = NULL;
+@@ -809,7 +953,7 @@ static HRESULT token_reply( const char *response, const char *old_id, const char
+         goto done;
+     }
+     if (FAILED(hr = json_string( response, "access_token", &access ))) goto done;
+-    hr = json_string( response, "id_token", &id );
++    hr = keep_id ? HRESULT_FROM_WIN32( ERROR_NOT_FOUND ) : json_string( response, "id_token", &id );
+     if (hr == HRESULT_FROM_WIN32( ERROR_NOT_FOUND ) && old_id)
+         hr = (id = strdup(old_id)) ? S_OK : E_OUTOFMEMORY;
+     if (FAILED(hr)) goto done;
+@@ -826,7 +970,12 @@ static HRESULT token_reply( const char *response, const char *old_id, const char
+     hr = json_string( response, "client_info", &client_info );
+     if (FAILED(hr) && hr != HRESULT_FROM_WIN32( ERROR_NOT_FOUND )) goto done;
+     if (scopes && FAILED(hr = utf8_to_hstring( scopes, &reply->scopes ))) goto done;
+-    if (client_info && FAILED(hr = utf8_to_hstring( client_info, &reply->client_info ))) goto done;
++    if (client_info && *client_info && FAILED(hr = utf8_to_hstring( client_info, &reply->client_info ))) goto done;
++    if (!reply->client_info)
++    {
++        if (FAILED(hr = make_client_info( reply, &reply->client_info ))) goto done;
++        if (reply->client_info) TRACE( "made client_info for the account\n" );
++    }
+     GetSystemTimeAsFileTime( &now );
+     seconds = (((UINT64)now.dwHighDateTime << 32) | now.dwLowDateTime) / 10000000;
+     if (seconds < 11644473600)
+@@ -846,6 +995,98 @@ done:
+     return hr;
+ }
+ 
++static BOOL is_consumer_authority( HSTRING authority )
++{
++    WCHAR tenant[37];
++
++    if (FAILED(identity_authority_tenant( authority, tenant ))) return FALSE;
++    return !wcscmp( tenant, L"consumers" ) || !wcscmp( tenant, L"9188040d-6c67-4c5b-b112-36a304b66dad" );
++}
++
++/* login.live.com knows Microsoft account applications by their 16 hex digit id, the
++ * last 16 digits of the GUID form 00000000-0000-0000-XXXX-XXXXXXXXXXXX. */
++static BOOL live_client_id( const char *client_id, char id[17] )
++{
++    if (strlen( client_id ) != 36 || strncmp( client_id, "00000000-0000-0000-", 19 ) || client_id[23] != '-')
++        return FALSE;
++    memcpy( id, client_id + 19, 4 );
++    memcpy( id + 4, client_id + 24, 12 );
++    id[16] = 0;
++    return TRUE;
++}
++
++/* The Microsoft account service ticket scopes (service::<site>::<policy>) of a scope list;
++ * S_FALSE if there are none. */
++static HRESULT live_service_scopes( HSTRING service, char **out )
++{
++    const char *cursor;
++    char *requested;
++    SIZE_T length;
++    HRESULT hr;
++
++    *out = NULL;
++    if (FAILED(hr = hstring_to_utf8( service, &requested ))) return hr;
++    if (!(*out = calloc( 1, strlen( requested ) + 1 )))
++    {
++        free( requested );
++        return E_OUTOFMEMORY;
++    }
++    for (cursor = requested; *cursor; cursor += length)
++    {
++        cursor += strspn( cursor, " " );
++        length = strcspn( cursor, " " );
++        if (length <= 9 || strncmp( cursor, "service::", 9 )) continue;
++        if (**out) strcat( *out, " " );
++        strncat( *out, cursor, length );
++    }
++    free( requested );
++    if (**out) return S_OK;
++    free( *out );
++    *out = NULL;
++    return S_FALSE;
++}
++
++/* Microsoft's identity platform does not hand out every legacy Microsoft account service
++ * ticket Office asks for (service::ssl.live.com::MBI_SSL_SHORT gets AADSTS70000 there);
++ * login.live.com, the Microsoft account service itself, redeems the same refresh token
++ * for them. Returns S_FALSE when the request is not one for such tickets. */
++static HRESULT live_refresh( const char *client_id, HSTRING authority, HSTRING service, const char *refresh,
++                             HANDLE cancel, char **response, DWORD *status )
++{
++    char live_id[17], *scopes = NULL, *encoded_refresh = NULL, *encoded_scopes = NULL, *body = NULL;
++    SIZE_T size;
++    HRESULT hr;
++
++    *response = NULL;
++    *status = 0;
++    if (!is_consumer_authority( authority ) || !live_client_id( client_id, live_id )) return S_FALSE;
++    if ((hr = live_service_scopes( service, &scopes )) != S_OK) return hr;
++    if (!(encoded_refresh = form_encode( refresh )) || !(encoded_scopes = form_encode( scopes )))
++    {
++        hr = E_OUTOFMEMORY;
++        goto done;
++    }
++    size = strlen( encoded_refresh ) + strlen( encoded_scopes ) + 80;
++    if (!(body = malloc( size )))
++    {
++        hr = E_OUTOFMEMORY;
++        goto done;
++    }
++    snprintf( body, size, "grant_type=refresh_token&client_id=%s&scope=%s&refresh_token=%s",
++              live_id, encoded_scopes, encoded_refresh );
++    TRACE( "client %s, scopes %s\n", live_id, debugstr_a(scopes) );
++    hr = http_post_to( LIVE_HOST, L"/oauth20_token.srf", body, cancel, response, status );
++
++done:
++    if (encoded_refresh) SecureZeroMemory( encoded_refresh, strlen(encoded_refresh) );
++    if (body) SecureZeroMemory( body, strlen(body) );
++    free( encoded_refresh );
++    free( encoded_scopes );
++    free( scopes );
++    free( body );
++    return hr;
++}
++
+ HRESULT identity_device_get_token( const GUID *application_id, HSTRING service, HSTRING authority,
+                                    HSTRING account_id, HSTRING login_hint, HANDLE cancel, struct identity_reply *reply )
+ {
+@@ -934,10 +1175,25 @@ HRESULT identity_device_get_token( const GUID *application_id, HSTRING service,
+     if (FAILED(hr)) goto done;
+     if (status != 200)
+     {
+-        hr = E_ACCESSDENIED;
+-        goto done;
++        log_identity_reply( TRUE, "token refresh", status, response );
++        if (response) SecureZeroMemory( response, strlen(response) );
++        free( response );
++        response = NULL;
++        hr = live_refresh( client_id, authority, service, refresh, cancel, &response, &status );
++        if (FAILED(hr)) goto done;
++        if (hr == S_FALSE)
++        {
++            hr = E_ACCESSDENIED;
++            goto done;
++        }
++        if (status != 200)
++        {
++            log_identity_error( "login.live.com token refresh", status, response );
++            hr = E_ACCESSDENIED;
++            goto done;
++        }
+     }
+-    hr = token_reply( response, id, client_id, reply );
++    hr = token_reply( response, id, FALSE, client_id, reply );
+     eagle_trace_native_identity( trace_id, 3, EAGLE_IDENTITY_RESPONSE, hr, __builtin_return_address(0) );
+     if (FAILED(hr) || FAILED(hr = WindowsCompareStringOrdinal( previous.account_id, reply->account_id, &comparison ))) goto done;
+     if (!reply->scopes && FAILED(hr = utf8_to_hstring( scopes, &reply->scopes ))) goto done;
+@@ -948,7 +1204,7 @@ HRESULT identity_device_get_token( const GUID *application_id, HSTRING service,
+     }
+     eagle_trace_native_identity( trace_id, 3, EAGLE_IDENTITY_PERSIST, E_PENDING, __builtin_return_address(0) );
+     hr = cancelled( cancel ) ? HRESULT_FROM_WIN32( ERROR_CANCELLED ) :
+-                              save_native_tokens( response, refresh, id, client_id, authority );
++                              save_native_tokens( response, refresh, id, FALSE, client_id, authority );
+     eagle_trace_native_identity( trace_id, 3, EAGLE_IDENTITY_PERSIST, hr, __builtin_return_address(0) );
+ 
+ done:
+@@ -972,74 +1228,272 @@ done:
+     return hr;
+ }
+ 
+-HRESULT identity_device_authorize( const GUID *application_id, HSTRING service, HSTRING authority, HSTRING login_hint,
+-                                   BOOL force, HANDLE cancel, struct identity_reply *reply )
++/* Microsoft account desktop sign-in.
++ *
++ * Device code sign-in is refused for Office's Microsoft account client, at the identity
++ * platform (AADSTS70000, whatever the scopes) and at login.live.com (invalid_grant once the
++ * user has approved the code), but login.live.com, the Microsoft account service, has the
++ * client's desktop redirect registered: the authorization code flow that Windows runs in
++ * its own browser window. The sign-in window (sign_in_window.c, a WebKitGTK window) does
++ * the same: it takes the oauth20_desktop.srf address with the code before that page
++ * loads, as the page removes the code from its address. PKCE and the state value tie
++ * the code to this sign-in. */
++
++static HRESULT random_text( char *out, SIZE_T bytes )
+ {
+-    char client_id[37], *scopes = NULL, *encoded_scopes = NULL, *body = NULL, *response = NULL;
+-    char *device_code = NULL, *encoded_code = NULL, *user_code = NULL, *verification_uri = NULL;
+-    char *error = NULL;
+-    UINT32 expires = 900, interval = 5, elapsed = 0;
+-    DWORD status;
+-    SIZE_T size;
+-    HRESULT hr = E_FAIL;
+-    ULONG trace_id = InterlockedIncrement( &trace_counter );
+-    WCHAR device_path[80], token_path[80];
++    BYTE random[32];
+ 
+-    eagle_trace_native_identity( trace_id, 2, EAGLE_IDENTITY_BEGIN, E_PENDING, __builtin_return_address(0) );
+-    if (!application_id || !reply)
++    if (bytes > sizeof(random) || BCryptGenRandom( NULL, random, bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG ))
++        return E_FAIL;
++    base64url( random, bytes, out );
++    SecureZeroMemory( random, sizeof(random) );
++    return S_OK;
++}
++
++static HRESULT pkce_challenge( const char *verifier, char challenge[44] )
++{
++    BYTE digest[32];
++
++    if (BCryptHash( BCRYPT_SHA256_ALG_HANDLE, NULL, 0, (BYTE *)verifier, strlen( verifier ), digest, sizeof(digest) ))
++        return E_FAIL;
++    base64url( digest, sizeof(digest), challenge );
++    return S_OK;
++}
++
++static int hex_value( char ch )
++{
++    if (ch >= '0' && ch <= '9') return ch - '0';
++    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
++    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
++    return -1;
++}
++
++/* the percent-decoded value of a query parameter, or NULL */
++static char *query_value( const char *query, const char *name )
++{
++    SIZE_T name_length = strlen( name ), length;
++    const char *cursor = query;
++    char *value, *write;
++
++    while (*cursor)
+     {
+-        eagle_trace_native_identity( trace_id, 2, EAGLE_IDENTITY_COMPLETE, E_POINTER, __builtin_return_address(0) );
+-        return E_POINTER;
++        length = strcspn( cursor, "&#" );
++        if (length > name_length && !strncmp( cursor, name, name_length ) && cursor[name_length] == '=')
++        {
++            const char *read = cursor + name_length + 1, *end = cursor + length;
++
++            if (!(value = write = malloc( end - read + 1 ))) return NULL;
++            while (read < end)
++            {
++                if (*read == '%' && end - read >= 3 && hex_value( read[1] ) >= 0 && hex_value( read[2] ) >= 0)
++                {
++                    *write++ = hex_value( read[1] ) * 16 + hex_value( read[2] );
++                    read += 3;
++                }
++                else if (*read == '+')
++                {
++                    *write++ = ' ';
++                    read++;
++                }
++                else *write++ = *read++;
++            }
++            *write = 0;
++            return value;
++        }
++        cursor += length;
++        if (*cursor == '#') break;
++        if (*cursor) cursor++;
+     }
+-    memset( reply, 0, sizeof(*reply) );
+-    if (!force)
++    return NULL;
++}
++
++/* The code from the redirect address the sign-in window stopped at: S_OK with the code,
++ * E_ACCESSDENIED with Microsoft's error, or E_UNEXPECTED for an address that is not one
++ * of this sign-in. */
++static HRESULT redirect_code( const WCHAR *address, const char *state, char **code, char **error )
++{
++    static const char prefix[] = LIVE_REDIRECT "?";
++    char *text = NULL, *returned_state = NULL;
++    const char *query;
++    HRESULT hr = E_UNEXPECTED;
++    int length;
++
++    *code = *error = NULL;
++    if (!(length = WideCharToMultiByte( CP_UTF8, 0, address, -1, NULL, 0, NULL, NULL )) ||
++        !(text = malloc( length )) || !WideCharToMultiByte( CP_UTF8, 0, address, -1, text, length, NULL, NULL ))
+     {
+-        eagle_trace_native_identity( trace_id, 2, EAGLE_IDENTITY_CACHE, E_PENDING, __builtin_return_address(0) );
+-        hr = identity_device_get_token( application_id, service, authority, NULL, login_hint, cancel, reply );
+-        eagle_trace_native_identity( trace_id, 2, EAGLE_IDENTITY_CACHE, hr, __builtin_return_address(0) );
++        free( text );
++        return text ? HRESULT_FROM_WIN32( GetLastError() ) : E_OUTOFMEMORY;
+     }
+-    if (SUCCEEDED(hr))
++    if (_strnicmp( text, prefix, sizeof(prefix) - 1 )) goto done;
++    query = text + sizeof(prefix) - 1;
++    if (!(returned_state = query_value( query, "state" )) || strcmp( returned_state, state ))
+     {
+-        eagle_trace_native_identity( trace_id, 2, EAGLE_IDENTITY_COMPLETE, S_OK, __builtin_return_address(0) );
+-        return S_OK;
++        WARN( "redirect for another sign-in\n" );
++        goto done;
+     }
+-    if (hr == HRESULT_FROM_WIN32( ERROR_SERVICE_NOT_ACTIVE ))
++    if ((*error = query_value( query, "error" )))
+     {
+-        static const WCHAR message[] = L"Secure credential storage is unavailable. Start or unlock a Secret Service-compatible keyring and try again.";
+-        WindowsCreateString( message, ARRAY_SIZE(message) - 1, &reply->error_message );
+-        eagle_trace_native_identity( trace_id, 2, EAGLE_IDENTITY_COMPLETE, hr, __builtin_return_address(0) );
+-        return hr;
++        char *description = query_value( query, "error_description" ), *both;
++        size_t size;
++
++        if (description && (both = malloc( size = strlen( *error ) + strlen( description ) + 3 )))
++        {
++            snprintf( both, size, "%s: %s", *error, description );
++            free( *error );
++            *error = both;
++        }
++        free( description );
++        hr = E_ACCESSDENIED;
+     }
+-    identity_reply_clear( reply );
+-    if (cancelled( cancel ))
++    else if ((*code = query_value( query, "code" )) && **code)
++        hr = S_OK;
++
++done:
++    SecureZeroMemory( text, strlen( text ) );
++    free( text );
++    free( returned_state );
++    if (hr != S_OK)
+     {
+-        hr = reply->error = HRESULT_FROM_WIN32( ERROR_CANCELLED );
+-        eagle_trace_native_identity( trace_id, 2, EAGLE_IDENTITY_COMPLETE, hr, __builtin_return_address(0) );
+-        return hr;
++        free( *code );
++        *code = NULL;
+     }
+-    if (FAILED(hr = guid_to_utf8( application_id, client_id )) ||
+-        FAILED(hr = build_endpoint( authority, L"devicecode", device_path )) ||
+-        FAILED(hr = build_endpoint( authority, L"token", token_path )) ||
+-        FAILED(hr = build_scopes( service, &scopes )))
++    return hr;
++}
++
++/* login.live.com's token reply may carry no id token: make an unsigned one naming the
++ * account from its user_id, the 16 hex digit Microsoft account id, and the login hint. */
++static HRESULT live_id_token( const char *response, const char *live_id, HSTRING login_hint, char **id_token )
++{
++    static const char header[] = "{\"alg\":\"none\",\"typ\":\"JWT\"}";
++    char *user = NULL, *hint = NULL, account[40], *claims = NULL, *encoded = NULL;
++    const char *username;
++    SIZE_T size, i;
++    HRESULT hr;
++
++    *id_token = NULL;
++    if (FAILED(hr = json_string( response, "user_id", &user ))) return hr;
++    for (i = 0; user[i]; ++i) if (hex_value( user[i] ) < 0) break;
++    if (i == 16 && !user[i]) snprintf( account, sizeof(account), "00000000-0000-0000-%.4s-%.12s", user, user + 4 );
++    else if (*user && strlen( user ) < sizeof(account) &&
++             strspn( user, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_." ) == strlen( user ))
++        strcpy( account, user );
++    else
++    {
++        hr = E_INVALIDARG;
+         goto done;
+-    if (!(encoded_scopes = form_encode( scopes )))
++    }
++    if (WindowsGetStringLen( login_hint ) && FAILED(hr = hstring_to_utf8( login_hint, &hint ))) goto done;
++    username = hint && *hint ? hint : user;
++    if (strpbrk( username, "\"\\" ))
+     {
+-        hr = E_OUTOFMEMORY;
++        hr = E_INVALIDARG;
+         goto done;
+     }
+-    size = strlen( client_id ) + strlen( encoded_scopes ) + 32;
+-    if (!(body = malloc( size )))
++    size = strlen( live_id ) + strlen( user ) + strlen( account ) + strlen( username ) + 256;
++    if (!(claims = malloc( size )) || !(encoded = malloc( (size + sizeof(header)) * 2 + 16 )))
+     {
+         hr = E_OUTOFMEMORY;
+         goto done;
+     }
+-    snprintf( body, size, "client_id=%s&scope=%s", client_id, encoded_scopes );
++    snprintf( claims, size, "{\"ver\":\"2.0\",\"iss\":\"https://login.live.com\",\"aud\":\"%s\",\"sub\":\"%s\","
++              "\"oid\":\"%s\",\"preferred_username\":\"%s\",\"tid\":\"9188040d-6c67-4c5b-b112-36a304b66dad\"}",
++              live_id, user, account, username );
++    base64url( (const BYTE *)header, sizeof(header) - 1, encoded );
++    strcat( encoded, "." );
++    base64url( (const BYTE *)claims, strlen( claims ), encoded + strlen( encoded ) );
++    strcat( encoded, ".unsigned" );
++    *id_token = encoded;
++    encoded = NULL;
++    TRACE( "made an id token for the account, login hint %s\n", hint && *hint ? "given" : "none" );
++
++done:
++    free( user );
++    free( hint );
++    free( claims );
++    free( encoded );
++    return hr;
++}
++
++/* The service ticket Office asked for plus the sign-in scopes, as one login.live.com request. */
++static HRESULT live_sign_in_scopes( HSTRING service, char **out )
++{
++    char *service_scopes = NULL;
++    SIZE_T size;
++    HRESULT hr;
++
++    *out = NULL;
++    if (FAILED(hr = live_service_scopes( service, &service_scopes ))) return hr;
++    size = (service_scopes ? strlen( service_scopes ) + 1 : 0) + sizeof(sign_in_scopes);
++    if ((*out = malloc( size )))
++        snprintf( *out, size, "%s%s%s", service_scopes ? service_scopes : "", service_scopes ? " " : "", sign_in_scopes );
++    free( service_scopes );
++    return *out ? S_OK : E_OUTOFMEMORY;
++}
++
++/* Replies with a login.live.com token response and keeps its tokens. */
++static HRESULT live_finish( const char *response, const char *client_id, const char *live_id, const char *scopes,
++                            HSTRING login_hint, HSTRING authority, ULONG trace_id, struct identity_reply *reply )
++{
++    struct identity_reply account = {0};
++    char *id_token = NULL;
++    BOOL keep_id = FALSE;
++    HRESULT hr;
++
++    /* the account: from Microsoft's id token if it names one for this client */
++    if (SUCCEEDED(json_string( response, "id_token", &id_token )))
++    {
++        if (FAILED(hr = read_account( id_token, client_id, &account )))
++        {
++            WARN( "unusable id token from login.live.com: %#lx\n", hr );
++            free( id_token );
++            id_token = NULL;
++        }
++        identity_reply_clear( &account );
++    }
++    else TRACE( "no id token from login.live.com\n" );
++    if (!id_token)
++    {
++        if (FAILED(hr = live_id_token( response, live_id, login_hint, &id_token ))) goto done;
++        keep_id = TRUE;
++    }
++    hr = token_reply( response, id_token, keep_id, client_id, reply );
++    eagle_trace_native_identity( trace_id, 2, EAGLE_IDENTITY_RESPONSE, hr, __builtin_return_address(0) );
++    if (FAILED(hr)) goto done;
++    if (!reply->scopes && FAILED(hr = utf8_to_hstring( scopes, &reply->scopes ))) goto done;
++    eagle_trace_native_identity( trace_id, 2, EAGLE_IDENTITY_PERSIST, E_PENDING, __builtin_return_address(0) );
++    hr = save_native_tokens( response, NULL, id_token, keep_id, client_id, authority );
++    eagle_trace_native_identity( trace_id, 2, EAGLE_IDENTITY_PERSIST, hr, __builtin_return_address(0) );
++    if (FAILED(hr)) goto done;
++    TRACE( "signed in\n" );
++    reply->error = S_OK;
++
++done:
++    free( id_token );
++    return hr;
++}
++
++/* Device code sign-in: asks host for a code with device_body, shows it, and polls token_path
++ * until the user has approved it in a browser. Returns the token response. */
++static HRESULT device_code_sign_in( const WCHAR *host, const WCHAR *device_path, const WCHAR *token_path,
++                                    const char *device_body, const char *client_id, const char *token_options,
++                                    HANDLE cancel, ULONG trace_id, char **out )
++{
++    char *response = NULL, *device_code = NULL, *encoded_code = NULL, *user_code = NULL;
++    char *verification_uri = NULL, *error = NULL, *body = NULL;
++    UINT32 expires = 900, interval = 5, elapsed = 0;
++    DWORD status;
++    SIZE_T size;
++    HRESULT hr;
++
++    *out = NULL;
+     eagle_trace_native_identity( trace_id, 2, EAGLE_IDENTITY_REQUEST, E_PENDING, __builtin_return_address(0) );
+-    hr = http_post( device_path, body, cancel, &response, &status );
++    hr = http_post_to( host, device_path, device_body, cancel, &response, &status );
+     eagle_trace_native_identity( trace_id, 2, EAGLE_IDENTITY_REQUEST, hr, __builtin_return_address(0) );
+     if (FAILED(hr)) goto done;
+     if (status != 200)
+     {
++        log_identity_error( "device code request", status, response );
+         hr = E_ACCESSDENIED;
+         goto done;
+     }
+@@ -1065,15 +1519,14 @@ HRESULT identity_device_authorize( const GUID *application_id, HSTRING service,
+         hr = E_OUTOFMEMORY;
+         goto done;
+     }
+-    size = strlen( client_id ) + strlen( encoded_code ) + 112;
+-    free( body );
++    size = strlen( token_options ) + strlen( client_id ) + strlen( encoded_code ) + 112;
+     if (!(body = malloc( size )))
+     {
+         hr = E_OUTOFMEMORY;
+         goto done;
+     }
+-    snprintf( body, size, "grant_type=urn%%3Aietf%%3Aparams%%3Aoauth%%3Agrant-type%%3Adevice_code&client_info=1&client_id=%s&device_code=%s",
+-              client_id, encoded_code );
++    snprintf( body, size, "grant_type=urn%%3Aietf%%3Aparams%%3Aoauth%%3Agrant-type%%3Adevice_code%s&client_id=%s&device_code=%s",
++              token_options, client_id, encoded_code );
+     do
+     {
+         if (cancel ? WaitForSingleObject( cancel, interval * 1000 ) == WAIT_OBJECT_0 :
+@@ -1088,19 +1541,23 @@ HRESULT identity_device_authorize( const GUID *application_id, HSTRING service,
+         free( error );
+         error = NULL;
+         eagle_trace_native_identity( trace_id, 2, EAGLE_IDENTITY_REQUEST, E_PENDING, __builtin_return_address(0) );
+-        hr = http_post( token_path, body, cancel, &response, &status );
++        hr = http_post_to( host, token_path, body, cancel, &response, &status );
+         eagle_trace_native_identity( trace_id, 2, EAGLE_IDENTITY_REQUEST, hr, __builtin_return_address(0) );
+         if (FAILED(hr)) goto done;
+         if (status == 200) break;
+         if (FAILED(json_string( response, "error", &error )))
+         {
++            log_identity_error( "device code token", status, response );
+             hr = E_ACCESSDENIED;
+             goto done;
+         }
++        TRACE( "token request: %s after %u seconds\n", debugstr_a(error), elapsed );
+         if (!strcmp( error, "slow_down" )) interval += 5;
+         else if (strcmp( error, "authorization_pending" ))
+         {
+-            hr = !strcmp( error, "authorization_declined" ) ? HRESULT_FROM_WIN32( ERROR_CANCELLED ) : E_ACCESSDENIED;
++            log_identity_error( "device code token", status, response );
++            hr = !strcmp( error, "authorization_declined" ) || !strcmp( error, "access_denied" )
++                 ? HRESULT_FROM_WIN32( ERROR_CANCELLED ) : E_ACCESSDENIED;
+             goto done;
+         }
+     } while (elapsed < expires);
+@@ -1114,32 +1571,243 @@ HRESULT identity_device_authorize( const GUID *application_id, HSTRING service,
+         hr = HRESULT_FROM_WIN32( ERROR_CANCELLED );
+         goto done;
+     }
+-    hr = token_reply( response, NULL, client_id, reply );
++    *out = response;
++    response = NULL;
++
++done:
++    if (body) SecureZeroMemory( body, strlen( body ) );
++    if (response) SecureZeroMemory( response, strlen( response ) );
++    free( body );
++    free( response );
++    free( device_code );
++    free( encoded_code );
++    free( user_code );
++    free( verification_uri );
++    free( error );
++    return hr;
++}
++
++static HRESULT live_authorize( const char *client_id, const char *live_id, HSTRING service, HSTRING authority,
++                               HSTRING login_hint, HANDLE cancel, ULONG trace_id, struct identity_reply *reply )
++{
++    char verifier[48], challenge[48], state[32], *scopes = NULL, *encoded_scopes = NULL;
++    char *hint = NULL, *encoded_hint = NULL, *url = NULL, *code = NULL, *error = NULL, *encoded_code = NULL;
++    char *body = NULL, *response = NULL;
++    WCHAR *url_w = NULL, *address = NULL;
++    DWORD status;
++    SIZE_T size;
++    HRESULT hr;
++    int length;
++
++    if (FAILED(hr = random_text( verifier, 32 )) || FAILED(hr = pkce_challenge( verifier, challenge )) ||
++        FAILED(hr = random_text( state, 16 )))
++        goto done;
++    if (FAILED(hr = live_sign_in_scopes( service, &scopes ))) goto done;
++    if (WindowsGetStringLen( login_hint ) &&
++        (FAILED(hr = hstring_to_utf8( login_hint, &hint )) || !(encoded_hint = form_encode( hint ))))
++    {
++        if (SUCCEEDED(hr)) hr = E_OUTOFMEMORY;
++        goto done;
++    }
++    if (!(encoded_scopes = form_encode( scopes )))
++    {
++        hr = E_OUTOFMEMORY;
++        goto done;
++    }
++    size = strlen( encoded_scopes ) + (encoded_hint ? strlen( encoded_hint ) : 0) + 400;
++    if (!(url = malloc( size )))
++    {
++        hr = E_OUTOFMEMORY;
++        goto done;
++    }
++    snprintf( url, size, "https://login.live.com/oauth20_authorize.srf?client_id=%s&response_type=code"
++              "&redirect_uri=https%%3A%%2F%%2Flogin.live.com%%2Foauth20_desktop.srf&scope=%s&state=%s"
++              "&code_challenge=%s&code_challenge_method=S256%s%s", live_id, encoded_scopes, state, challenge,
++              encoded_hint ? "&login_hint=" : "", encoded_hint ? encoded_hint : "" );
++    TRACE( "client %s, scopes %s, login hint %s\n", live_id, debugstr_a(scopes), encoded_hint ? "given" : "none" );
++    length = MultiByteToWideChar( CP_UTF8, 0, url, -1, NULL, 0 );
++    if (!length || !(url_w = malloc( length * sizeof(WCHAR) )) ||
++        !MultiByteToWideChar( CP_UTF8, 0, url, -1, url_w, length ))
++    {
++        hr = url_w ? HRESULT_FROM_WIN32( GetLastError() ) : E_OUTOFMEMORY;
++        goto done;
++    }
++
++    eagle_trace_native_identity( trace_id, 2, EAGLE_IDENTITY_PROMPT, E_PENDING, __builtin_return_address(0) );
++    if (cancelled( cancel ))
++    {
++        hr = HRESULT_FROM_WIN32( ERROR_CANCELLED );
++        goto done;
++    }
++    hr = identity_browser_sign_in( url_w, L"" LIVE_REDIRECT, cancel, &address );
++    if (SUCCEEDED(hr)) hr = redirect_code( address, state, &code, &error );
++    eagle_trace_native_identity( trace_id, 2, EAGLE_IDENTITY_PROMPT, hr, __builtin_return_address(0) );
++    if (error && (strstr( error, "access_denied" ) || strstr( error, "cancel" )))
++    {
++        TRACE( "sign-in page: %s\n", debugstr_a(error) );
++        hr = HRESULT_FROM_WIN32( ERROR_CANCELLED );
++    }
++    else if (error) ERR( "sign-in page: %s\n", debugstr_a(error) );
++    if (FAILED(hr)) goto done;
++
++    if (!(encoded_code = form_encode( code )))
++    {
++        hr = E_OUTOFMEMORY;
++        goto done;
++    }
++    size = strlen( encoded_code ) + strlen( verifier ) + 200;
++    if (!(body = malloc( size )))
++    {
++        hr = E_OUTOFMEMORY;
++        goto done;
++    }
++    snprintf( body, size, "grant_type=authorization_code&client_id=%s&code=%s"
++              "&redirect_uri=https%%3A%%2F%%2Flogin.live.com%%2Foauth20_desktop.srf&code_verifier=%s",
++              live_id, encoded_code, verifier );
++    eagle_trace_native_identity( trace_id, 2, EAGLE_IDENTITY_REQUEST, E_PENDING, __builtin_return_address(0) );
++    hr = http_post_to( LIVE_HOST, L"/oauth20_token.srf", body, cancel, &response, &status );
++    eagle_trace_native_identity( trace_id, 2, EAGLE_IDENTITY_REQUEST, hr, __builtin_return_address(0) );
++    if (FAILED(hr)) goto done;
++    if (status != 200)
++    {
++        log_identity_error( "login.live.com sign-in", status, response );
++        hr = E_ACCESSDENIED;
++        goto done;
++    }
++
++    hr = live_finish( response, client_id, live_id, scopes, login_hint, authority, trace_id, reply );
++
++done:
++    SecureZeroMemory( verifier, sizeof(verifier) );
++    if (code) SecureZeroMemory( code, strlen(code) );
++    if (encoded_code) SecureZeroMemory( encoded_code, strlen(encoded_code) );
++    if (body) SecureZeroMemory( body, strlen(body) );
++    if (response) SecureZeroMemory( response, strlen(response) );
++    free( scopes );
++    free( encoded_scopes );
++    free( hint );
++    free( encoded_hint );
++    free( url );
++    free( url_w );
++    if (address) SecureZeroMemory( address, wcslen( address ) * sizeof(WCHAR) );
++    free( address );
++    free( code );
++    free( error );
++    free( encoded_code );
++    free( body );
++    free( response );
++    return hr;
++}
++
++HRESULT identity_device_authorize( const GUID *application_id, HSTRING service, HSTRING authority, HSTRING login_hint,
++                                   BOOL force, HANDLE cancel, struct identity_reply *reply )
++{
++    char client_id[37], *scopes = NULL, *encoded_scopes = NULL, *body = NULL, *response = NULL;
++    char *id_token = NULL, live_id[17];
++    SIZE_T size;
++    HRESULT hr = E_FAIL;
++    ULONG trace_id = InterlockedIncrement( &trace_counter );
++    WCHAR device_path[80], token_path[80];
++
++    eagle_trace_native_identity( trace_id, 2, EAGLE_IDENTITY_BEGIN, E_PENDING, __builtin_return_address(0) );
++    if (!application_id || !reply)
++    {
++        eagle_trace_native_identity( trace_id, 2, EAGLE_IDENTITY_COMPLETE, E_POINTER, __builtin_return_address(0) );
++        return E_POINTER;
++    }
++    memset( reply, 0, sizeof(*reply) );
++    if (!force)
++    {
++        eagle_trace_native_identity( trace_id, 2, EAGLE_IDENTITY_CACHE, E_PENDING, __builtin_return_address(0) );
++        hr = identity_device_get_token( application_id, service, authority, NULL, login_hint, cancel, reply );
++        eagle_trace_native_identity( trace_id, 2, EAGLE_IDENTITY_CACHE, hr, __builtin_return_address(0) );
++    }
++    if (SUCCEEDED(hr))
++    {
++        eagle_trace_native_identity( trace_id, 2, EAGLE_IDENTITY_COMPLETE, S_OK, __builtin_return_address(0) );
++        return S_OK;
++    }
++    if (hr == HRESULT_FROM_WIN32( ERROR_SERVICE_NOT_ACTIVE ))
++    {
++        static const WCHAR message[] = L"Secure credential storage is unavailable. Start or unlock a Secret Service-compatible keyring and try again.";
++        WindowsCreateString( message, ARRAY_SIZE(message) - 1, &reply->error_message );
++        eagle_trace_native_identity( trace_id, 2, EAGLE_IDENTITY_COMPLETE, hr, __builtin_return_address(0) );
++        return hr;
++    }
++    identity_reply_clear( reply );
++    if (cancelled( cancel ))
++    {
++        hr = reply->error = HRESULT_FROM_WIN32( ERROR_CANCELLED );
++        eagle_trace_native_identity( trace_id, 2, EAGLE_IDENTITY_COMPLETE, hr, __builtin_return_address(0) );
++        return hr;
++    }
++    if (FAILED(hr = guid_to_utf8( application_id, client_id )) ||
++        FAILED(hr = build_endpoint( authority, L"devicecode", device_path )) ||
++        FAILED(hr = build_endpoint( authority, L"token", token_path )))
++        goto done;
++    /* Requests for scopes that are never handed out (telemetry tickets) fail before any
++     * prompt, as build_scopes() refuses them. Microsoft accounts on a Microsoft account
++     * client sign in at login.live.com in the sign-in window: login.live.com hands out the
++     * service ticket itself, and refuses device codes for Office's client. Others
++     * sign in for the account and a refresh token only, then redeem that for the requested
++     * scopes as a silent request would: v2's device code grant is refused some of the
++     * Microsoft account service tickets Office asks for, which a refresh token gets. */
++    if (FAILED(hr = build_scopes( service, &scopes ))) goto done;
++    free( scopes );
++    scopes = NULL;
++    if (is_consumer_authority( authority ) && live_client_id( client_id, live_id ))
++    {
++        hr = live_authorize( client_id, live_id, service, authority, login_hint, cancel, trace_id, reply );
++        goto done;
++    }
++    if (!(encoded_scopes = form_encode( sign_in_scopes )))
++    {
++        hr = E_OUTOFMEMORY;
++        goto done;
++    }
++    size = strlen( client_id ) + strlen( encoded_scopes ) + 32;
++    if (!(body = malloc( size )))
++    {
++        hr = E_OUTOFMEMORY;
++        goto done;
++    }
++    snprintf( body, size, "client_id=%s&scope=%s", client_id, encoded_scopes );
++    TRACE( "client %s, endpoint %s, scopes %s\n", client_id, debugstr_w(device_path), sign_in_scopes );
++    if (FAILED(hr = device_code_sign_in( IDENTITY_HOST, device_path, token_path, body, client_id, "&client_info=1",
++                                         cancel, trace_id, &response )))
++        goto done;
++    /* the account the user signed in with, checked against this client */
++    if (SUCCEEDED(hr = json_string( response, "id_token", &id_token )))
++        hr = read_account( id_token, client_id, reply );
+     eagle_trace_native_identity( trace_id, 2, EAGLE_IDENTITY_RESPONSE, hr, __builtin_return_address(0) );
+     if (FAILED(hr)) goto done;
+-    if (!reply->scopes && FAILED(hr = utf8_to_hstring( scopes, &reply->scopes ))) goto done;
+     eagle_trace_native_identity( trace_id, 2, EAGLE_IDENTITY_PERSIST, E_PENDING, __builtin_return_address(0) );
+-    hr = save_native_tokens( response, NULL, NULL, client_id, authority );
++    hr = save_native_tokens( response, NULL, NULL, FALSE, client_id, authority );
+     eagle_trace_native_identity( trace_id, 2, EAGLE_IDENTITY_PERSIST, hr, __builtin_return_address(0) );
+     if (FAILED(hr)) goto done;
++    TRACE( "signed in, getting the requested token\n" );
++    identity_reply_clear( reply );
++    hr = identity_device_get_token( application_id, service, authority, NULL, NULL, cancel, reply );
++    if (FAILED(hr)) goto done;
+     reply->error = S_OK;
+-    hr = S_OK;
+ 
+ done:
+     if (FAILED(hr))
+     {
+         identity_reply_clear( reply );
+         reply->error = hr;
++        if (hr == HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED ))
++        {
++            static const WCHAR message[] = L"Microsoft account sign-in needs WebKitGTK for Python (Debian and Ubuntu: gir1.2-webkit2-4.1).";
++            WindowsCreateString( message, ARRAY_SIZE(message) - 1, &reply->error_message );
++        }
+     }
+     free( scopes );
+     free( encoded_scopes );
++    if (response) SecureZeroMemory( response, strlen( response ) );
+     free( body );
+     free( response );
+-    free( device_code );
+-    free( encoded_code );
+-    free( user_code );
+-    free( verification_uri );
+-    free( error );
++    free( id_token );
+     eagle_trace_native_identity( trace_id, 2, EAGLE_IDENTITY_COMPLETE, hr, __builtin_return_address(0) );
+     return hr;
+ }
+diff --git a/dlls/windows.security.authentication.onlineid/identity_bridge.c b/dlls/windows.security.authentication.onlineid/identity_bridge.c
+index 417b97b0f50..8b90b92fb0a 100644
+--- a/dlls/windows.security.authentication.onlineid/identity_bridge.c
++++ b/dlls/windows.security.authentication.onlineid/identity_bridge.c
+@@ -95,6 +95,11 @@ static BOOL init_unix_lib(void)
+     return unix_lib_initialized;
+ }
+ 
++BOOL identity_unix_ready(void)
++{
++    return init_unix_lib();
++}
++
+ static HRESULT builder_reserve( struct message_builder *builder, SIZE_T extra )
+ {
+     SIZE_T capacity;
+@@ -177,19 +182,10 @@ static HRESULT device_authorize_client( HSTRING client_id, HSTRING scopes, HSTRI
+                                        HSTRING account_id, HSTRING login_hint, BOOL silent, BOOL force, HANDLE cancel,
+                                        struct identity_reply *reply )
+ {
+-    const WCHAR *value;
+-    WCHAR guid_string[39];
+-    UINT32 length;
+     GUID application_id;
+     HRESULT hr;
+ 
+-    value = WindowsGetStringRawBuffer( client_id, &length );
+-    if (length != 36) return E_INVALIDARG;
+-    guid_string[0] = '{';
+-    memcpy( guid_string + 1, value, length * sizeof(*value) );
+-    guid_string[37] = '}';
+-    guid_string[38] = 0;
+-    if (FAILED(hr = CLSIDFromString( guid_string, &application_id ))) return hr;
++    if (FAILED(hr = identity_client_guid( client_id, &application_id ))) return hr;
+     if (silent) return identity_device_get_token( &application_id, scopes, authority, account_id, login_hint, cancel, reply );
+     return identity_device_authorize( &application_id, scopes, authority, login_hint, force, cancel, reply );
+ }
+diff --git a/dlls/windows.security.authentication.onlineid/private.h b/dlls/windows.security.authentication.onlineid/private.h
+index 7569a18d4f9..50d2fb6ddf3 100644
+--- a/dlls/windows.security.authentication.onlineid/private.h
++++ b/dlls/windows.security.authentication.onlineid/private.h
+@@ -79,6 +79,10 @@ extern HRESULT identity_device_get_token( const GUID *application_id, HSTRING se
+ extern HRESULT identity_native_credentials( UINT operation, const char *client_id, HSTRING authority,
+                                             char *data, DWORD capacity, DWORD *size );
+ extern HRESULT identity_authority_tenant( HSTRING authority, WCHAR tenant[37] );
++extern HRESULT identity_client_guid( HSTRING client_id, GUID *guid );
++extern BOOL identity_unix_ready(void);
++extern HRESULT identity_browser_sign_in( const WCHAR *start_url, const WCHAR *end_prefix, HANDLE cancel,
++                                         WCHAR **result );
+ extern HRESULT identity_device_list_accounts( HSTRING client_id, HSTRING authority, HANDLE cancel,
+                                               struct identity_reply *reply );
+ extern void identity_reply_clear( struct identity_reply *reply );
+diff --git a/dlls/windows.security.authentication.onlineid/unixlib.c b/dlls/windows.security.authentication.onlineid/unixlib.c
+index 83e94008317..535c560e3a8 100644
+--- a/dlls/windows.security.authentication.onlineid/unixlib.c
++++ b/dlls/windows.security.authentication.onlineid/unixlib.c
+@@ -204,6 +204,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
+ {
+     exchange,
+     credentials,
++    sign_in_window,
+ };
+ 
+ C_ASSERT( ARRAY_SIZE(__wine_unix_call_funcs) == unix_funcs_count );
+diff --git a/dlls/windows.security.authentication.onlineid/unixlib.h b/dlls/windows.security.authentication.onlineid/unixlib.h
+index d54996dd24c..a7f2208d52a 100644
+--- a/dlls/windows.security.authentication.onlineid/unixlib.h
++++ b/dlls/windows.security.authentication.onlineid/unixlib.h
+@@ -14,6 +14,7 @@ enum onlineid_unix_funcs
+ {
+     unix_exchange,
+     unix_credentials,
++    unix_sign_in_window,
+     unix_funcs_count,
+ };
+ 
+@@ -47,3 +48,17 @@ struct credential_params
+ };
+ 
+ extern NTSTATUS credentials( void *args );
++
++/* UTF-8 strings; result receives the redirect address the window stopped at */
++struct sign_in_params
++{
++    UINT64 start_url;
++    UINT64 end_prefix;
++    UINT64 title;
++    UINT64 result;
++    UINT64 cancel;
++    UINT32 result_capacity;
++    UINT32 result_size;
++};
++
++extern NTSTATUS sign_in_window( void *args );
+diff --git a/dlls/windows.security.authentication.onlineid/web_async.c b/dlls/windows.security.authentication.onlineid/web_async.c
+index 46b52b86750..99764b3e708 100644
+--- a/dlls/windows.security.authentication.onlineid/web_async.c
++++ b/dlls/windows.security.authentication.onlineid/web_async.c
+@@ -11,6 +11,10 @@
+ 
+ #include "private.h"
+ 
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(onlineid);
++
+ #define ASYNC_CLOSED ((AsyncStatus)4)
+ #define HANDLER_ASSIGNED ((IUnknown *)~(ULONG_PTR)0)
+ 
+@@ -392,6 +396,50 @@ static const IAsyncInfoVtbl info_vtbl =
+     info_Close,
+ };
+ 
++/* The login hint a request carries in its properties (Office passes the address the user
++ * typed on its sign-in page there), or an empty string. Traces the property names only. */
++static HRESULT request_login_hint( IWebTokenRequest *request, HSTRING *login_hint )
++{
++    IIterable_IKeyValuePair_HSTRING_HSTRING *iterable = NULL;
++    IIterator_IKeyValuePair_HSTRING_HSTRING *iterator = NULL;
++    IMap_HSTRING_HSTRING *properties = NULL;
++    boolean current = FALSE;
++    HRESULT hr;
++
++    *login_hint = NULL;
++    if (SUCCEEDED(IWebTokenRequest_get_Properties( request, &properties )) &&
++        SUCCEEDED(IMap_HSTRING_HSTRING_QueryInterface( properties, &IID_IIterable_IKeyValuePair_HSTRING_HSTRING,
++                                                       (void **)&iterable )) &&
++        SUCCEEDED(IIterable_IKeyValuePair_HSTRING_HSTRING_First( iterable, &iterator )))
++    {
++        IIterator_IKeyValuePair_HSTRING_HSTRING_get_HasCurrent( iterator, &current );
++        while (current)
++        {
++            IKeyValuePair_HSTRING_HSTRING *pair;
++            HSTRING key = NULL, value = NULL;
++
++            if (FAILED(IIterator_IKeyValuePair_HSTRING_HSTRING_get_Current( iterator, &pair ))) break;
++            IKeyValuePair_HSTRING_HSTRING_get_Key( pair, &key );
++            IKeyValuePair_HSTRING_HSTRING_get_Value( pair, &value );
++            TRACE( "request property %s, %u characters\n", debugstr_hstring( key ), WindowsGetStringLen( value ) );
++            if (!*login_hint && WindowsGetStringLen( value ) &&
++                (!wcsicmp( WindowsGetStringRawBuffer( key, NULL ), L"LoginHint" ) ||
++                 !wcsicmp( WindowsGetStringRawBuffer( key, NULL ), L"login_hint" )))
++                WindowsDuplicateString( value, login_hint );
++            WindowsDeleteString( key );
++            WindowsDeleteString( value );
++            IKeyValuePair_HSTRING_HSTRING_Release( pair );
++            if (FAILED(IIterator_IKeyValuePair_HSTRING_HSTRING_MoveNext( iterator, &current ))) break;
++        }
++    }
++    if (iterator) IIterator_IKeyValuePair_HSTRING_HSTRING_Release( iterator );
++    if (iterable) IIterable_IKeyValuePair_HSTRING_HSTRING_Release( iterable );
++    if (properties) IMap_HSTRING_HSTRING_Release( properties );
++    if (*login_hint) return S_OK;
++    hr = WindowsCreateString( L"", 0, login_hint );
++    return hr;
++}
++
+ static HRESULT token_worker( struct web_async_operation *impl, IInspectable **result )
+ {
+     IWebAccountProvider *provider = NULL;
+@@ -412,6 +460,8 @@ static HRESULT token_worker( struct web_async_operation *impl, IInspectable **re
+         FAILED(hr = IWebAccountProvider2_get_Authority( provider2, &authority )) ||
+         FAILED(hr = WindowsCreateString( L"", 0, &policy )))
+         goto done;
++    TRACE( "silent %d, prompt %d, account %p, authority %s, client %s, scopes %s\n", impl->u.token.silent, prompt,
++           impl->u.token.account, debugstr_hstring( authority ), debugstr_hstring( client_id ), debugstr_hstring( scopes ) );
+     if (prompt != WebTokenRequestPromptType_Default && prompt != WebTokenRequestPromptType_ForceAuthentication)
+     {
+         hr = E_INVALIDARG;
+@@ -432,7 +482,7 @@ static HRESULT token_worker( struct web_async_operation *impl, IInspectable **re
+     else if (impl->u.token.account)
+         hr = IWebAccount_get_UserName( impl->u.token.account, &login_hint );
+     else
+-        hr = WindowsCreateString( L"", 0, &login_hint );
++        hr = request_login_hint( impl->u.token.request, &login_hint );
+     if (FAILED(hr)) goto done;
+     if (impl->u.token.silent)
+     {
+@@ -441,6 +491,7 @@ static HRESULT token_worker( struct web_async_operation *impl, IInspectable **re
+     }
+     else
+         hr = identity_bridge_authorize_client( client_id, scopes, authority, login_hint, policy, prompt == WebTokenRequestPromptType_ForceAuthentication, impl->cancel, &reply );
++    TRACE( "token request: %#lx\n", hr );
+     if (SUCCEEDED(hr))
+         hr = web_token_result_create( impl->u.token.request, provider, &reply, WebTokenRequestStatus_Success, &token_result );
+     else if (hr == HRESULT_FROM_WIN32( ERROR_CANCELLED ))
+@@ -515,7 +566,10 @@ static HRESULT accounts_worker( struct web_async_operation *impl, IInspectable *
+     if (FAILED(hr = IWebAccountProvider_QueryInterface( impl->u.accounts.provider,
+         &IID_IWebAccountProvider2, (void **)&provider2 )) ||
+         FAILED(hr = IWebAccountProvider2_get_Authority( provider2, &authority ))) goto done;
++    TRACE( "provider %s, authority %s, client %s\n", debugstr_hstring( provider_id ),
++           debugstr_hstring( authority ), debugstr_hstring( impl->u.accounts.client_id ) );
+     hr = identity_bridge_list_accounts( impl->u.accounts.client_id, authority, impl->cancel, &reply );
++    TRACE( "list accounts: %#lx\n", hr );
+     if (hr == HRESULT_FROM_WIN32( ERROR_CANCELLED )) goto done;
+     reply.error = hr;
+     hr = web_accounts_result_create( impl->u.accounts.provider, &reply, &accounts_result );
+@@ -635,6 +689,8 @@ HRESULT web_async_provider_create( HSTRING provider_id, HSTRING authority, boole
+     static const WCHAR runtime_name[] = L"Windows.Foundation.IAsyncOperation`1<Windows.Security.Credentials.WebAccountProvider>";
+     struct web_async_operation *impl = NULL;
+     HRESULT hr;
++
++    TRACE( "provider %s, authority %s, system %d\n", debugstr_hstring( provider_id ), debugstr_hstring( authority ), system_provider );
+     if (!out) return E_POINTER;
+     *out = NULL;
+     if (FAILED(hr = operation_create( WEB_ASYNC_PROVIDER, &IID_IAsyncOperation_WebAccountProvider,
+diff --git a/dlls/windows.security.authentication.onlineid/sign_in_unix.c b/dlls/windows.security.authentication.onlineid/sign_in_unix.c
+new file mode 100644
+index 00000000000..0e84669c99e
+--- /dev/null
++++ b/dlls/windows.security.authentication.onlineid/sign_in_unix.c
+@@ -0,0 +1,275 @@
++/* Sign-in window: a WebKitGTK window for OAuth authorization code sign-in (Unix side)
++ *
++ * Shows a sign-in page in a WebKitGTK window and stops at the first navigation to the
++ * redirect address, taking that address before its page loads, as Windows' web
++ * authentication broker does with its own browser. Microsoft account's desktop redirect
++ * page removes the code from its address as soon as it loads, and its sign-in pages need
++ * a current browser engine, which Wine's mshtml is not.
++ *
++ * The window is a small Python program run with python3 and the WebKit2 4.1 GObject
++ * bindings (Debian: gir1.2-webkit2-4.1). It writes one line on standard output:
++ * "OK <address>", "CANCEL" when the user closes the window, or "NOWEBKIT <reason>".
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <poll.h>
++#include <signal.h>
++#include <spawn.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/wait.h>
++#include <time.h>
++#include <unistd.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winternl.h"
++
++#include "unixlib.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(onlineid);
++
++extern char **environ;
++
++static const char sign_in_script[] =
++    "import sys\n"
++    "try:\n"
++    "    import gi\n"
++    "    gi.require_version('Gtk', '3.0')\n"
++    "    gi.require_version('WebKit2', '4.1')\n"
++    "    from gi.repository import GLib, Gtk, WebKit2\n"
++    "except (ImportError, ValueError) as error:\n"
++    "    print('NOWEBKIT', error, flush=True)\n"
++    "    sys.exit(0)\n"
++    "\n"
++    "start, end, title = sys.argv[1], sys.argv[2].lower(), sys.argv[3]\n"
++    "GLib.set_prgname('microsoft-365-sign-in')\n"
++    "GLib.set_application_name(title)\n"
++    "done = []\n"
++    "\n"
++    "def finish(line):\n"
++    "    if not done:\n"
++    "        done.append(line)\n"
++    "        print(line, flush=True)\n"
++    "        Gtk.main_quit()\n"
++    "\n"
++    "def reached(uri):\n"
++    "    if uri and uri.lower().startswith(end):\n"
++    "        finish('OK ' + uri)\n"
++    "        return True\n"
++    "    return False\n"
++    "\n"
++    "def decide(view, decision, kind):\n"
++    "    if kind == WebKit2.PolicyDecisionType.RESPONSE:\n"
++    "        return False\n"
++    "    uri = decision.get_navigation_action().get_request().get_uri() or ''\n"
++    "    # the redirect, pop-ups and anything that would leave for another application\n"
++    "    if (reached(uri) or kind == WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION or\n"
++    "            not uri.startswith(('https:', 'about:', 'data:', 'blob:'))):\n"
++    "        decision.ignore()\n"
++    "        return True\n"
++    "    return False\n"
++    "\n"
++    "def changed(view, event):\n"
++    "    if reached(view.get_uri()):\n"
++    "        view.stop_loading()\n"
++    "\n"
++    "view = WebKit2.WebView.new_with_context(WebKit2.WebContext.new_ephemeral())\n"
++    "view.connect('decide-policy', decide)\n"
++    "view.connect('load-changed', changed)\n"
++    "window = Gtk.Window(title=title)\n"
++    "window.set_default_size(480, 640)\n"
++    "window.set_position(Gtk.WindowPosition.CENTER)\n"
++    "window.add(view)\n"
++    "window.connect('destroy', lambda window: finish('CANCEL'))\n"
++    "# quit with the process that asked: the read end of standard output closes\n"
++    "GLib.io_add_watch(1, GLib.PRIORITY_DEFAULT, GLib.IOCondition.ERR | GLib.IOCondition.HUP,\n"
++    "                  lambda *args: Gtk.main_quit() or done.append('') or False)\n"
++    "view.load_uri(start)\n"
++    "window.show_all()\n"
++    "window.present()\n"
++    "Gtk.main()\n";
++
++#define MAX_OUTPUT (64 * 1024)
++#define SIGN_IN_TIMEOUT_MS (60 * 60 * 1000)
++
++static LONGLONG monotonic_ms(void)
++{
++    struct timespec now;
++    clock_gettime( CLOCK_MONOTONIC, &now );
++    return (LONGLONG)now.tv_sec * 1000 + now.tv_nsec / 1000000;
++}
++
++static BOOL is_cancelled( HANDLE cancel )
++{
++    LARGE_INTEGER timeout = {0};
++    return cancel && NtWaitForSingleObject( cancel, FALSE, &timeout ) == STATUS_SUCCESS;
++}
++
++/* Ends the helper: asks it to quit when the sign-in is abandoned, and kills it if it has
++ * not ended two seconds later. */
++static void end_helper( pid_t pid, BOOL abandon )
++{
++    LONGLONG deadline = monotonic_ms() + 2000;
++    int status;
++
++    if (abandon) kill( pid, SIGTERM );
++    while (waitpid( pid, &status, WNOHANG ) == 0)
++    {
++        if (monotonic_ms() >= deadline)
++        {
++            kill( pid, SIGKILL );
++            waitpid( pid, &status, 0 );
++            break;
++        }
++        usleep( 20000 );
++    }
++}
++
++static pid_t spawn_helper( const char *start_url, const char *end_prefix, const char *title, int output, int *error )
++{
++    char *argv[] = { (char *)"python3", (char *)"-I", (char *)"-c", (char *)sign_in_script, (char *)start_url,
++                     (char *)end_prefix, (char *)title, NULL };
++    posix_spawn_file_actions_t actions;
++    posix_spawnattr_t attributes;
++    sigset_t signals;
++    pid_t pid = -1;
++
++    posix_spawn_file_actions_init( &actions );
++    posix_spawn_file_actions_addopen( &actions, 0, "/dev/null", O_RDONLY, 0 );
++    posix_spawn_file_actions_adddup2( &actions, output, 1 );
++#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 34))
++    posix_spawn_file_actions_addclosefrom_np( &actions, 3 );
++#endif
++    /* Wine's threads block and handle signals of their own; give the helper the defaults */
++    posix_spawnattr_init( &attributes );
++    sigemptyset( &signals );
++    posix_spawnattr_setsigmask( &attributes, &signals );
++    sigfillset( &signals );
++    sigdelset( &signals, SIGKILL );
++    sigdelset( &signals, SIGSTOP );
++    posix_spawnattr_setsigdefault( &attributes, &signals );
++    posix_spawnattr_setflags( &attributes, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF );
++    *error = posix_spawnp( &pid, "python3", &actions, &attributes, argv, environ );
++    posix_spawnattr_destroy( &attributes );
++    posix_spawn_file_actions_destroy( &actions );
++    return *error ? -1 : pid;
++}
++
++NTSTATUS sign_in_window( void *args )
++{
++    struct sign_in_params *params = args;
++    const char *start_url = (const char *)(uintptr_t)params->start_url;
++    const char *end_prefix = (const char *)(uintptr_t)params->end_prefix;
++    const char *title = (const char *)(uintptr_t)params->title;
++    char *result = (char *)(uintptr_t)params->result, *output, *line_end;
++    HANDLE cancel = (HANDLE)(uintptr_t)params->cancel;
++    LONGLONG deadline = monotonic_ms() + SIGN_IN_TIMEOUT_MS;
++    NTSTATUS status = STATUS_UNSUCCESSFUL;
++    size_t size = 0;
++    int fds[2], error;
++    pid_t pid;
++
++    params->result_size = 0;
++    if (!start_url || !end_prefix || !title || !result || !params->result_capacity) return STATUS_INVALID_PARAMETER;
++    if (!(output = malloc( MAX_OUTPUT + 1 ))) return STATUS_NO_MEMORY;
++    if (pipe2( fds, O_CLOEXEC ) < 0)
++    {
++        free( output );
++        return STATUS_UNSUCCESSFUL;
++    }
++    pid = spawn_helper( start_url, end_prefix, title, fds[1], &error );
++    close( fds[1] );
++    if (pid == -1)
++    {
++        ERR( "cannot run python3 for the sign-in window: %s\n", strerror( error ) );
++        close( fds[0] );
++        free( output );
++        return error == ENOENT ? STATUS_NOT_SUPPORTED : STATUS_UNSUCCESSFUL;
++    }
++    TRACE( "sign-in window process %d\n", (int)pid );
++
++    for (;;)
++    {
++        struct pollfd descriptor = {fds[0], POLLIN, 0};
++        ssize_t count;
++        int ready;
++
++        if (is_cancelled( cancel ))
++        {
++            status = STATUS_CANCELLED;
++            break;
++        }
++        if (monotonic_ms() >= deadline)
++        {
++            status = STATUS_IO_TIMEOUT;
++            break;
++        }
++        if ((ready = poll( &descriptor, 1, 100 )) < 0 && errno != EINTR)
++        {
++            status = STATUS_UNSUCCESSFUL;
++            break;
++        }
++        if (ready <= 0) continue;
++        if ((count = read( fds[0], output + size, MAX_OUTPUT - size )) < 0)
++        {
++            if (errno == EINTR || errno == EAGAIN) continue;
++            status = STATUS_UNSUCCESSFUL;
++            break;
++        }
++        size += count;
++        output[size] = 0;
++        if (!count || size == MAX_OUTPUT || strchr( output, '\n' ))
++        {
++            status = STATUS_SUCCESS;
++            break;
++        }
++    }
++    close( fds[0] );
++    end_helper( pid, status != STATUS_SUCCESS );
++
++    if (!status)
++    {
++        if ((line_end = strchr( output, '\n' ))) *line_end = 0;
++        if (!strncmp( output, "OK ", 3 ))
++        {
++            size_t length = strlen( output + 3 );
++
++            if (length >= params->result_capacity) status = STATUS_BUFFER_TOO_SMALL;
++            else
++            {
++                memcpy( result, output + 3, length + 1 );
++                params->result_size = length;
++            }
++        }
++        else if (!strcmp( output, "CANCEL" )) status = STATUS_CANCELLED;
++        else if (!strncmp( output, "NOWEBKIT", 8 ))
++        {
++            ERR( "WebKitGTK for Python is missing (Debian: gir1.2-webkit2-4.1): %s\n", debugstr_a(output + 8) );
++            status = STATUS_NOT_SUPPORTED;
++        }
++        else
++        {
++            ERR( "the sign-in window failed%s\n", size ? "" : " without a reply" );
++            status = STATUS_UNSUCCESSFUL;
++        }
++    }
++    explicit_bzero( output, size );
++    free( output );
++    return status;
++}
+diff --git a/dlls/windows.security.authentication.onlineid/sign_in_window.c b/dlls/windows.security.authentication.onlineid/sign_in_window.c
+new file mode 100644
+index 00000000000..1a60cef854f
+--- /dev/null
++++ b/dlls/windows.security.authentication.onlineid/sign_in_window.c
+@@ -0,0 +1,95 @@
++/* Sign-in window: browser sign-in that stops at a redirect address
++ *
++ * The window itself is a WebKitGTK window run by the Unix side (sign_in_unix.c): it
++ * shows the sign-in pages and returns the first address that starts with the redirect
++ * address, before that page loads, as Windows' web authentication broker does.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ */
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "private.h"
++#include "winternl.h"
++#include "unixlib.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(onlineid);
++
++#define MAX_ADDRESS (32 * 1024)
++
++static char *to_utf8( const WCHAR *text )
++{
++    int length = WideCharToMultiByte( CP_UTF8, 0, text, -1, NULL, 0, NULL, NULL );
++    char *out;
++
++    if (!length || !(out = malloc( length ))) return NULL;
++    WideCharToMultiByte( CP_UTF8, 0, text, -1, out, length, NULL, NULL );
++    return out;
++}
++
++/* Shows start_url in the sign-in window until it navigates to an address that starts with
++ * end_prefix, and returns that address. ERROR_CANCELLED when the user closes the window
++ * or cancel is signalled, ERROR_NOT_SUPPORTED when the window cannot be shown (no python3
++ * or no WebKitGTK bindings). */
++HRESULT identity_browser_sign_in( const WCHAR *start_url, const WCHAR *end_prefix, HANDLE cancel, WCHAR **result )
++{
++    struct sign_in_params params = {0};
++    char *start = NULL, *end = NULL, *address = NULL;
++    NTSTATUS status;
++    HRESULT hr;
++    int length;
++
++    *result = NULL;
++    if (!identity_unix_ready()) return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED );
++    if (!(start = to_utf8( start_url )) || !(end = to_utf8( end_prefix )) || !(address = malloc( MAX_ADDRESS )))
++    {
++        hr = E_OUTOFMEMORY;
++        goto done;
++    }
++    params.start_url = (UINT_PTR)start;
++    params.end_prefix = (UINT_PTR)end;
++    params.title = (UINT_PTR)"Sign in to Microsoft 365";
++    params.result = (UINT_PTR)address;
++    params.cancel = (UINT_PTR)cancel;
++    params.result_capacity = MAX_ADDRESS;
++    status = WINE_UNIX_CALL( unix_sign_in_window, &params );
++    TRACE( "sign-in window: %#lx\n", status );
++    switch (status)
++    {
++    case STATUS_SUCCESS:
++        hr = S_OK;
++        break;
++    case STATUS_CANCELLED:
++        hr = HRESULT_FROM_WIN32( ERROR_CANCELLED );
++        goto done;
++    case STATUS_NOT_SUPPORTED:
++        hr = HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED );
++        goto done;
++    case STATUS_IO_TIMEOUT:
++        hr = HRESULT_FROM_WIN32( ERROR_TIMEOUT );
++        goto done;
++    default:
++        hr = HRESULT_FROM_NT( status );
++        goto done;
++    }
++
++    if (!(length = MultiByteToWideChar( CP_UTF8, 0, address, params.result_size + 1, NULL, 0 )) ||
++        !(*result = malloc( length * sizeof(WCHAR) )))
++    {
++        hr = length ? E_OUTOFMEMORY : HRESULT_FROM_WIN32( GetLastError() );
++        goto done;
++    }
++    MultiByteToWideChar( CP_UTF8, 0, address, params.result_size + 1, *result, length );
++
++done:
++    if (address) SecureZeroMemory( address, MAX_ADDRESS );
++    free( address );
++    free( start );
++    free( end );
++    return hr;
++}
